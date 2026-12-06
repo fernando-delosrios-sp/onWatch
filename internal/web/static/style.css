@@ -103,6 +103,34 @@
   --chart-search: #F59E0B;
   --chart-toolcalls: #3B82F6;
   --chart-anthropic: #D97757;
+
+  /* Aliases for tokens referenced by the notification center, card chips and
+     the settings account lists. Each points at a token that already themes
+     itself; data-theme sits on <html> (this same element), so one definition
+     resolves to the right value in both light and dark. */
+  --accent-red: var(--status-danger);
+  /* Icon color: the -text shade clears 3:1 on the card in both themes (the
+     plain peach is 2.1:1 on white). */
+  --accent-amber: var(--accent-peach-text);
+  --accent-amber-muted: var(--accent-peach-muted);
+  --border-subtle: var(--border-light);
+  --surface-elevated: var(--surface-raised);
+  /* Hover on the card-colored notification menu: page is 1.12:1 off the card
+     in both themes, where card-alt is 1.06:1 in light and inset 1.04:1 in dark. */
+  --surface-hover: var(--surface-page);
+  --bg-primary: var(--surface-page);
+  --on-surface: var(--text-primary);
+  --on-surface-variant: var(--text-secondary);
+  --outline: var(--text-muted);
+  --outline-variant: var(--border-light);
+  --surface-container: var(--surface-card-alt);
+  --border: var(--border-default);
+  --text-disabled: var(--text-muted);
+
+  /* Foreground for filled accent controls. White fails WCAG AA on both theme
+     teals (2.5:1 dark, 3.7:1 light) and on coral (3.1:1); this near-black
+     clears 4.5:1 on each (7.5:1, 5.0:1, 6.0:1). */
+  --text-on-accent: #0B1220;
 }
 
 /* ═══════════════════════════════════════════
@@ -236,7 +264,7 @@ button, input, select { font-family: inherit; }
   top: -40px;
   left: 0;
   background: var(--accent-teal);
-  color: var(--text-inverse);
+  color: var(--text-on-accent);
   padding: 8px 16px;
   z-index: 100;
   transition: top var(--transition-base);
@@ -316,6 +344,22 @@ button, input, select { font-family: inherit; }
   max-width: 100%;
   overflow-x: auto;
   scrollbar-width: thin;
+  /* Edge fades are toggled from JS by updateProviderTabOverflow() so a row that
+     fits shows no affordance and a scrollable row hints at the hidden tabs.
+     The padding keeps a tab scrolled into view clear of the 24px fade. */
+  scroll-padding-inline: 24px;
+}
+.provider-tabs.can-scroll-left {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 24px, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 24px, #000 100%);
+}
+.provider-tabs.can-scroll-right {
+  -webkit-mask-image: linear-gradient(to left, transparent 0, #000 24px, #000 100%);
+  mask-image: linear-gradient(to left, transparent 0, #000 24px, #000 100%);
+}
+.provider-tabs.can-scroll-left.can-scroll-right {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 24px, #000 calc(100% - 24px), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 24px, #000 calc(100% - 24px), transparent 100%);
 }
 .provider-tab {
   display: inline-flex;
@@ -385,10 +429,6 @@ button, input, select { font-family: inherit; }
 }
 
 .notification-center {
-  flex-shrink: 0;
-}
-
-.codex-profile-dropdown {
   flex-shrink: 0;
 }
 
@@ -549,6 +589,11 @@ button, input, select { font-family: inherit; }
 /* Welcome banner */
 .welcome-banner {
   margin-bottom: 20px;
+  /* Title plus the account picker (Codex, MiniMax, Alibaba) when one is shown. */
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
 }
 .welcome-title {
   font-size: 26px;
@@ -1005,8 +1050,6 @@ button, input, select { font-family: inherit; }
   box-shadow: var(--shadow-card);
   cursor: pointer;
   transition: transform var(--transition-base), box-shadow var(--transition-base), border-color var(--transition-base);
-  opacity: 0;
-  animation: cardEntrance 400ms ease forwards;
   position: relative;
   overflow: hidden;
 }
@@ -1020,6 +1063,16 @@ button, input, select { font-family: inherit; }
 }
 .quota-card:active { transform: translateY(0); }
 .quota-card.anthropic-card:hover { border-color: var(--accent-anthropic); }
+
+/* Card entrance, first appearance only. The cards' own style stays fully
+   opaque: the keyframes apply only while the animation runs (fill-mode
+   backwards covers the stagger delay), so a cancelled animation never leaves a
+   card at opacity 0. card-entrance.js marks <html> .cards-settled once the
+   first cards are in, and re-rendered cards then appear in place. */
+.quota-card,
+.account-overview-card { animation: cardEntrance 400ms ease backwards; }
+.cards-settled .quota-card,
+.cards-settled .account-overview-card { animation: none; }
 
 @keyframes cardEntrance {
   from { opacity: 0; transform: translateY(10px); }
@@ -2064,7 +2117,7 @@ button, input, select { font-family: inherit; }
 }
 .page-btn.active {
   background: var(--accent-teal);
-  color: var(--text-inverse);
+  color: var(--text-on-accent);
   border-color: var(--accent-teal);
 }
 .page-btn:disabled {
@@ -2094,9 +2147,19 @@ button, input, select { font-family: inherit; }
   justify-content: center;
   padding: 24px;
   opacity: 0;
-  transition: opacity var(--transition-base);
+  /* display:flex above wins over the [hidden] UA rule, so visibility is what
+     takes a closed overlay out of the accessibility tree and the tab order
+     (position:fixed already keeps it out of the flow). Closing delays the flip
+     to hidden until the 200ms fade (--transition-base) ends; opening flips to
+     visible at once, so the close button can take focus straight away. */
+  visibility: hidden;
+  transition: opacity var(--transition-base), visibility 0s linear 200ms;
 }
-.modal-overlay:not([hidden]) { opacity: 1; }
+.modal-overlay:not([hidden]) {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity var(--transition-base), visibility 0s;
+}
 .modal-overlay[hidden] { pointer-events: none; }
 
 .modal-content {
@@ -2329,7 +2392,7 @@ button, input, select { font-family: inherit; }
   width: 100%;
   padding: 13px;
   background: var(--accent-teal);
-  color: #FFFFFF;
+  color: var(--text-on-accent);
   border: none;
   border-radius: var(--radius-md);
   font-size: 15px;
@@ -2420,7 +2483,7 @@ button, input, select { font-family: inherit; }
 
 .footer-update-btn {
   background: var(--accent-coral, #D97757);
-  color: #fff;
+  color: var(--text-on-accent);
   border: none;
   border-radius: 12px;
   padding: 4px 12px;
@@ -2518,7 +2581,9 @@ button, input, select { font-family: inherit; }
   .welcome-title { font-size: 22px; }
   .both-view { grid-template-columns: 1fr; gap: 16px; }
   .chart-container.both-charts { grid-template-columns: 1fr; }
-  .provider-tabs { margin-left: 0; }
+  /* The tabs take their own full-width, single scrollable row under the
+     brand and controls instead of being squeezed beside them. */
+  .provider-tabs { margin-left: 0; flex: 1 1 100%; max-width: 100%; order: 1; }
   .provider-tab { padding: 5px 12px; font-size: 12px; }
 }
 
@@ -2551,7 +2616,6 @@ button, input, select { font-family: inherit; }
   .session-detail-grid { grid-template-columns: 1fr; }
   .last-updated { font-size: 11px; }
   .welcome-title { font-size: 20px; }
-  .codex-profile-menu { left: auto; right: 0; }
 }
 
 /* ═══════════════════════════════════════════
@@ -3057,7 +3121,7 @@ select.settings-input {
 .modal-footer-btn svg { width: 14px; height: 14px; }
 .modal-footer-btn-primary {
   background: var(--accent-teal);
-  color: var(--text-inverse);
+  color: var(--text-on-accent);
 }
 .modal-footer-btn-secondary {
   background: var(--surface-card);
@@ -3306,7 +3370,7 @@ select.settings-input {
   padding: 12px 24px;
   border: none;
   background: var(--accent-teal);
-  color: #FFFFFF;
+  color: var(--text-on-accent);
   font-size: 14px;
   font-weight: 600;
   font-family: var(--font-primary);
@@ -3668,6 +3732,16 @@ select.settings-input {
   background: var(--border-default);
 }
 
+/* Beside the page title the banner's gap does the spacing, and a divider would
+   hang at the start of the line when the picker wraps. */
+.welcome-banner .codex-profile-dropdown {
+  margin-left: 0;
+}
+
+.welcome-banner .codex-profile-dropdown::before {
+  content: none;
+}
+
 .codex-profile-trigger {
   display: flex;
   align-items: center;
@@ -3888,8 +3962,6 @@ body.accounts-overview-mode #sessions-section {
   position: relative;
   overflow: hidden;
   transition: transform var(--transition-base), box-shadow var(--transition-base), border-color var(--transition-base);
-  opacity: 0;
-  animation: cardEntrance 400ms ease forwards;
 }
 
 .account-overview-card:hover {
@@ -4066,18 +4138,22 @@ body.accounts-overview-mode #sessions-section {
   box-shadow: var(--shadow-lg);
   z-index: 1000;
   overflow: hidden;
-  /* Animation */
+  /* Animation. visibility hides the closed menu from the a11y tree and the tab
+     order; closing delays it until the 150ms fade ends, opening shows it at once. */
   opacity: 0;
+  visibility: hidden;
   transform: translateY(-8px) scale(0.95);
   transform-origin: top right;
-  transition: opacity 150ms ease-out, transform 150ms ease-out;
+  transition: opacity 150ms ease-out, transform 150ms ease-out, visibility 0s linear 150ms;
   pointer-events: none;
 }
 
 .notification-dropdown.visible {
   opacity: 1;
+  visibility: visible;
   transform: translateY(0) scale(1);
   pointer-events: auto;
+  transition: opacity 150ms ease-out, transform 150ms ease-out, visibility 0s;
 }
 
 .notification-header {
@@ -4463,7 +4539,7 @@ body.accounts-overview-mode #sessions-section {
     transition-duration: 0.01ms !important;
   }
   .progress-fill { transition: none; }
-  .quota-card, .insights-panel, .chart-section, .cycle-overview-section, .cycles-section, .sessions-section {
+  .quota-card, .account-overview-card, .insights-panel, .chart-section, .cycle-overview-section, .cycles-section, .sessions-section {
     opacity: 1;
     animation: none;
   }

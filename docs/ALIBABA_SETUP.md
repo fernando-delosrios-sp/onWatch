@@ -22,31 +22,52 @@ Polling spends no quota. Cookies and the `SEC_TOKEN` are never logged, and the d
 
 Log in at https://modelstudio.console.alibabacloud.com, open the Token Plan page, then capture the session cookies using either method.
 
+> **Treat the cookie like a password.** `login_aliyunid_ticket` is your full Alibaba Cloud browser session, not a read-only key: anyone who has it can act as you in the console until the session ends. Never share it, paste it into issues or chats, or commit it. Keep any file that holds it owner-only:
+>
+> ```bash
+> chmod 600 ~/.onwatch/.env ~/.onwatch/alibaba-cookies.txt
+> ```
+
+**Minimum cookie (as of 2026-11-18)**
+
+One cookie is enough: `login_aliyunid_ticket` (domain `.alibabacloud.com`, often HttpOnly). You do not need a full Cookie header export.
+
+```env
+ALIBABA_COOKIES='login_aliyunid_ticket=<value_from_browser>'
+```
+
+In a `.env` file or a Docker Compose value, use single quotes. Cookie values often contain `$` (sometimes `$$`), and without quotes Docker Compose (and many shells) treat `$` as variable expansion and can corrupt the ticket. Double quotes do not help - only `'...'` keeps `$` literal. Paste the value as copied from the browser; do not strip or rewrite `$` characters yourself. This quoting is only for `.env` and Compose files: when you paste cookies into the dashboard, paste them as they are, without quotes.
+
+In DevTools, open **Application** (or **Storage**) -> **Cookies** -> the console host, find `login_aliyunid_ticket`, and copy its value. A full Cookie header or Netscape export still works if you prefer.
+
 **Cookie header from DevTools (preferred, no extension)**
 
 1. Open the browser developer tools and switch to the **Network** tab
 2. Reload the Token Plan page and click the request for the page itself
-3. Copy the `Cookie` request header value (`name=value; name2=value2; ...`)
+3. Copy the `Cookie` request header value (`name=value; name2=value2; ...`), or keep only `login_aliyunid_ticket=...`
 
 This is the quickest option and needs no third-party software. A leading `Cookie:` prefix and line breaks are stripped.
 
 **Netscape `cookies.txt`**
 
-If you prefer a file, use an open-source cookie exporter you trust that runs locally and does not upload your cookies anywhere. Export cookies only for the Alibaba console site, not for all sites. Save the file, for example as `~/.onwatch/alibaba-cookies.txt`, then remove or disable the extension afterwards. `#HttpOnly_` lines are supported, so HttpOnly session cookies are included.
+If you prefer a full file export, use any open-source cookies.txt exporter you trust that runs locally in the browser, for example [Get cookies.txt LOCALLY](https://github.com/kairi003/Get-cookies.txt-LOCALLY). Check what an extension can access before installing it: it can read your cookies. Export cookies only for the Alibaba console site, not for all sites. Save the file, for example as `~/.onwatch/alibaba-cookies.txt` (owner-only, `chmod 600`), then remove or disable the extension afterwards. `#HttpOnly_` lines are supported, so HttpOnly session cookies are included.
 
 onWatch keeps only the `alibabacloud.com` cookies from a Netscape export, so cookies for other sites are dropped before anything is stored.
 
 Both formats are accepted everywhere onWatch takes cookies, including the setup wizard and the install scripts. When you give a file path, a raw header file is accepted as long as it is non-empty and holds at least one `name=value` pair; a Netscape export is accepted only when it contains `alibabacloud.com` cookies. The path must not end in a backslash, because a trailing backslash breaks the quoted `.env` value.
 
-Start with the DevTools Cookie header: it needs no extension. If Alibaba answers it with a WAF or sign-in redirect, fall back to the Netscape export. An export records the domain of each cookie, so onWatch sends only the cookies that match each request host; a pasted Cookie header is replayed as-is, and the usage gateway lives on another host (`bailian-singapore-cs.alibabacloud.com`).
+Start with `login_aliyunid_ticket` alone. If that fails, paste a full DevTools Cookie header, then fall back to a Netscape export. An export records the domain of each cookie, so onWatch sends only the cookies that match each request host; a pasted Cookie header is replayed as-is, and the usage gateway lives on another host (`bailian-singapore-cs.alibabacloud.com`).
 
 ## 2. Configure onWatch
 
 Add one of these to your environment file (`~/.onwatch/.env` for local installs):
 
 ```env
-# Option A: inline (Cookie header or Netscape text)
-ALIBABA_COOKIES=login_aliyunid_ticket=...; ...
+# Option A: inline - one cookie is enough
+# Prefer single quotes so `$` / `$$` in the ticket stay literal
+ALIBABA_COOKIES='login_aliyunid_ticket=<value_from_browser>'
+# Or a full Cookie header / Netscape text if you prefer
+# ALIBABA_COOKIES='login_aliyunid_ticket=...; ...'
 
 # Option B: a file, read at startup
 ALIBABA_COOKIES_FILE=/home/you/.onwatch/alibaba-cookies.txt
@@ -113,11 +134,12 @@ Accounts that exist only in the database also start polling at startup, even wit
 The console session is a normal browser login, so it expires like one (the lifetime is set by Alibaba, and logging out ends it). When it does:
 
 - The poll fails with `unauthorized - session expired or SEC_TOKEN missing`, and the card stops updating (it is marked stale after 30 minutes)
-- Re-export the cookies and update them by editing the account in the dashboard
+- Re-export the cookies and update them by editing the account in **Settings -> Providers -> Alibaba Token Plan**
 
 Tips:
 
 - Export cookies right after a fresh login, from the page that loads the Token Plan
+- When the session expires, re-copy only `login_aliyunid_ticket` and paste it into the account in **Settings -> Providers -> Alibaba Token Plan**. Changing `ALIBABA_COOKIES` does not help: environment cookies only fill an account that has none
 - Do not log out of the console in that browser afterwards - logging out ends the session
 
 Note that `ALIBABA_COOKIES` / `ALIBABA_COOKIES_FILE` only fill an account that has no cookies. To replace expired cookies on the `default` account, update them from the dashboard.

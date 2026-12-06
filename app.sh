@@ -33,8 +33,12 @@ ${CYAN}USAGE:${NC}
 
 ${CYAN}FLAGS:${NC}
     --build,   -b                  Build production binary (macOS includes menubar support)
-    --test,    -t                  Run all tests with race detection and coverage
+    --test,    -t                  Run Go tests with race detection and coverage
+    --test-frontend                Run the dashboard JS tests (vitest; needs node >= 22.12)
     --smoke,   -s                  Quick validation: vet + build check + short tests
+    --generate, -g                 Rebuild internal/web/static/app.js from internal/web/frontend/
+                                   (--build, --run, --smoke and --release do this too;
+                                   build, run and smoke fall back to the committed bundle if it fails)
     --run,     -r                  Build and run in debug mode (foreground)
     --release                      Run tests, then build release binaries
     --clean,   -c                  Remove binary, coverage files, dist/, test cache
@@ -47,8 +51,10 @@ ${CYAN}FLAGS:${NC}
 
 ${CYAN}EXAMPLES:${NC}
     ./app.sh --build               # Build production binary
-    ./app.sh --test                # Run full test suite
+    ./app.sh --test                # Run Go test suite
+    ./app.sh --test-frontend       # Run the dashboard JS tests (opt-in)
     ./app.sh --smoke               # Quick pre-commit check
+    ./app.sh --generate            # Rebuild the dashboard JS bundle after editing frontend/
     ./app.sh --clean --build --run  # Clean, rebuild, and run
     ./app.sh --deps --build --test  # Install deps, build, test
     ./app.sh --release              # Full release build (5 platforms)
@@ -59,7 +65,7 @@ ${CYAN}EXAMPLES:${NC}
 
 ${CYAN}NOTES:${NC}
     Flags can be combined. Execution order is always:
-    deps -> clean -> build -> test -> smoke -> release -> run
+    deps -> clean -> generate -> build -> test -> test-frontend -> smoke -> release -> run
     With --docker, build/run/clean/stop operate on Docker instead of native Go.
 EOF
 }
@@ -67,8 +73,13 @@ EOF
 # --- Flag parsing ---
 DO_DEPS=false
 DO_CLEAN=false
+DO_GENERATE=false
+# GENERATE_REQUIRED: only an explicit --generate or --release must regenerate
+# the bundle. Build, run and smoke fall back to the committed one.
+GENERATE_REQUIRED=false
 DO_BUILD=false
 DO_TEST=false
+DO_TEST_FRONTEND=false
 DO_SMOKE=false
 DO_RELEASE=false
 DO_RUN=false
@@ -80,18 +91,30 @@ if [[ $# -eq 0 ]]; then
     exit 0
 fi
 
+# Build, run, smoke and release embed static/app.js, so they also set
+# DO_GENERATE and never ship a stale bundle.
 for arg in "$@"; do
     case "$arg" in
+        --generate|-g)
+            DO_GENERATE=true
+            GENERATE_REQUIRED=true ;;
         --build|-b)
-            DO_BUILD=true ;;
+            DO_BUILD=true
+            DO_GENERATE=true ;;
         --test|-t)
             DO_TEST=true ;;
+        --test-frontend)
+            DO_TEST_FRONTEND=true ;;
         --smoke|-s)
-            DO_SMOKE=true ;;
+            DO_SMOKE=true
+            DO_GENERATE=true ;;
         --run|-r)
-            DO_RUN=true ;;
+            DO_RUN=true
+            DO_GENERATE=true ;;
         --release)
-            DO_RELEASE=true ;;
+            DO_RELEASE=true
+            DO_GENERATE=true
+            GENERATE_REQUIRED=true ;;
         --clean|-c)
             DO_CLEAN=true ;;
         --stop)
@@ -178,6 +201,43 @@ do_clean() {
     success "Clean complete."
 }
 
+# static/app.js is generated from internal/web/frontend/ by esbuild (a Go tool
+# dependency) and committed, so a plain `go build` works too.
+#
+# When regenerating fails (offline with an empty module cache, say) and the
+# bundle was only needed for a build, run or smoke check, the committed
+# static/app.js is used instead, restored first in case esbuild left it half
+# written. An explicit --generate or --release still fails.
+do_generate() {
+    info "Bundling dashboard JS (go generate ./internal/web)..."
+    local bundle="$SCRIPT_DIR/internal/web/static/app.js"
+    local backup=""
+    if [[ -f "$bundle" ]]; then
+        backup=$(mktemp)
+        cp "$bundle" "$backup"
+    fi
+    if (cd "$SCRIPT_DIR" && go generate ./internal/web); then
+        [[ -n "$backup" ]] && rm -f "$backup"
+        return 0
+    fi
+    if $GENERATE_REQUIRED || [[ -z "$backup" ]]; then
+        [[ -n "$backup" ]] && { cp "$backup" "$bundle"; rm -f "$backup"; }
+        error "go generate ./internal/web failed."
+        return 1
+    fi
+    if ! git -C "$SCRIPT_DIR" diff --quiet HEAD -- internal/web/frontend ||
+       [[ -n "$(git -C "$SCRIPT_DIR" ls-files --others --exclude-standard -- internal/web/frontend)" ]]; then
+        cp "$backup" "$bundle"
+        rm -f "$backup"
+        error "Bundle fallback refused: frontend sources differ from HEAD, or not a git checkout."
+        return 1
+    fi
+    cp "$backup" "$bundle"
+    rm -f "$backup"
+    warn "go generate ./internal/web failed; building with the committed internal/web/static/app.js."
+    warn "Frontend sources are unchanged. Run ./app.sh --generate once the module cache or network is back."
+}
+
 do_build() {
     info "Building onWatch v${VERSION}..."
     build_native_binary "$SCRIPT_DIR/$BINARY"
@@ -228,12 +288,42 @@ build_darwin() {
 }
 
 do_test() {
-    info "Running tests with race detection and coverage..."
+    info "Running Go tests with race detection and coverage..."
     cd "$SCRIPT_DIR"
     # Default Go timeout (10m) is too short for ./internal/web under -race.
     # CI uses 15m; local/full-module runs need a little more headroom.
     go test -race -cover -count=1 -timeout 20m ./...
-    success "All tests passed."
+    success "All Go tests passed."
+    info "Dashboard JS tests are opt-in: run ./app.sh --test-frontend (needs node >= 22.12)."
+}
+
+# The dashboard JS tests live in internal/web/frontend and are not Go tests. They
+# are opt-in (--test-frontend, and do_release) because npm installs and runs
+# packages as the invoking user, with access to the Keychain, ~/.claude and
+# provider API keys; --test must stay Go only. This path is deliberate, so a
+# missing or too-old node is an error rather than a silent skip. The node check
+# also rejects a node that does not run (e.g. a mise shim with no version set).
+do_js_test() {
+    local frontend="$SCRIPT_DIR/internal/web/frontend"
+    local node_ok='const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major > 22 || (major === 22 && minor >= 12) ? 0 : 1)'
+
+    if ! command -v npm &>/dev/null || ! command -v node &>/dev/null; then
+        error "The dashboard JS tests need npm and node >= 22.12, but one is missing."
+        return 1
+    fi
+    if ! node -e "$node_ok" 2>/dev/null; then
+        error "The dashboard JS tests need node >= 22.12 (found $(node --version 2>/dev/null || echo unknown))."
+        return 1
+    fi
+
+    info "Running dashboard JS tests (vitest)..."
+    # npm ci wipes node_modules, so only run it when the lockfile is newer than the last install.
+    # --ignore-scripts (also set in internal/web/frontend/.npmrc) keeps install
+    # scripts from running on the developer's machine.
+    if [[ "$frontend/package-lock.json" -nt "$frontend/node_modules/.package-lock.json" ]]; then
+        npm --prefix "$frontend" ci --ignore-scripts
+    fi
+    npm --prefix "$frontend" test
 }
 
 do_smoke() {
@@ -256,6 +346,9 @@ do_release() {
     info "Running tests before release..."
     cd "$SCRIPT_DIR"
     go test -race -cover -count=1 -timeout 20m ./...
+    # A release is a deliberate, CI-like path, so run the dashboard JS tests too.
+    # They need node >= 22.12 and fail clearly if it is missing.
+    do_js_test
     success "Tests passed."
 
     info "Building release artifacts for onWatch v${VERSION}..."
@@ -383,13 +476,14 @@ do_docker_clean() {
     success "Docker clean complete."
 }
 
-# --- Execute in order: deps -> clean -> build -> test -> smoke -> release -> run/stop ---
+# --- Execute in order: deps -> clean -> generate -> build -> test -> test-frontend -> smoke -> release -> run/stop ---
 
 if $DO_DOCKER; then
     $DO_DEPS    && do_deps
     $DO_CLEAN   && do_docker_clean
     $DO_BUILD   && do_docker_build
     $DO_TEST    && do_test
+    $DO_TEST_FRONTEND && do_js_test
     $DO_SMOKE   && do_docker_build
     $DO_RELEASE && { warn "Release builds native binaries, not Docker images. Skipping."; }
     $DO_STOP    && do_docker_stop
@@ -397,8 +491,10 @@ if $DO_DOCKER; then
 else
     $DO_DEPS    && do_deps
     $DO_CLEAN   && do_clean
+    $DO_GENERATE && do_generate
     $DO_BUILD   && do_build
     $DO_TEST    && do_test
+    $DO_TEST_FRONTEND && do_js_test
     $DO_SMOKE   && do_smoke
     $DO_RELEASE && do_release
     $DO_STOP    && do_stop

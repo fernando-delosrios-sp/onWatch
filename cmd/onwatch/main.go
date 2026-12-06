@@ -105,6 +105,21 @@ var (
 	initialPIDFilePath = filepath.Join(defaultPIDDir(), "onwatch.pid")
 )
 
+// shouldHandOffToLaunchd reports whether a CLI start on macOS should go through
+// the installed LaunchAgent instead of starting a daemon of its own. The
+// launchd job itself and foreground runs (--debug, --debugstdout) start
+// normally: a foreground run is an explicit request for a process attached to
+// this terminal.
+func shouldHandOffToLaunchd(testMode, underLaunchd bool) bool {
+	if runtime.GOOS != "darwin" || testMode || underLaunchd {
+		return false
+	}
+	if hasFlag("--debug") || hasFlag("--debugstdout") {
+		return false
+	}
+	return autostartInstalled()
+}
+
 // hasFlag checks if a flag exists anywhere in os.Args[1:].
 func hasFlag(flag string) bool {
 	for _, arg := range os.Args[1:] {
@@ -773,6 +788,18 @@ func run() error {
 		return nil
 	}
 
+	// Before loading provider credentials or taking over the PID file, hand
+	// production starts to the installed LaunchAgent. The launchd job itself
+	// still takes over from a previous standalone instance.
+	underLaunchd := service.UnderSupervisor()
+	if shouldHandOffToLaunchd(testMode, underLaunchd) {
+		if err := loadLaunchAgent(); err != nil {
+			return fmt.Errorf("start via launchd: %w", err)
+		}
+		fmt.Println("onWatch is running (managed by launchd)")
+		return nil
+	}
+
 	// Memory tuning: GOMEMLIMIT triggers MADV_DONTNEED which actually shrinks RSS.
 	// Without this, Go uses MADV_FREE on macOS - pages are reclaimable but still
 	// counted in RSS, causing a permanent ratchet effect.
@@ -818,11 +845,6 @@ func run() error {
 	}
 
 	isDaemonChild := os.Getenv("_ONWATCH_DAEMON") == "1"
-	// launchd (or the Windows auto-start supervisor) owns the process: forking
-	// into the background would make it think the job died and relaunch it in
-	// a loop.
-	underLaunchd := service.UnderSupervisor()
-
 	// Write early diagnostic to stderr (inherited log file fd) BEFORE slog is configured.
 	// If the daemon child crashes during init, this ensures the log file isn't empty.
 	if isDaemonChild {
@@ -836,7 +858,7 @@ func run() error {
 	// No-op if not under systemd or already up to date.
 	update.MigrateSystemdUnit(slog.Default())
 
-	// Stop any previous instance (parent does this, daemon child skips it)
+	// Stop any previous instance (parent does this, daemon child skips it).
 	if !isDaemonChild {
 		stopPreviousInstance(cfg.Port, testMode)
 		_ = stopMenubarProcess(testMode)
@@ -1705,6 +1727,10 @@ func run() error {
 	}
 	if anthropicAg != nil {
 		anthropicAg.SetPollingCheck(func() bool { return isPollingEnabled("anthropic") })
+		// Auto quota-starter (Beta, issue #162): read fresh from provider_settings
+		// each poll so the dashboard toggle needs no restart; falls back to
+		// ANTHROPIC_AUTO_START_5H.
+		anthropicAg.SetAutoStartCheck(anthropicAutoStartCheck(cfg, db))
 	}
 	if copilotAg != nil {
 		copilotAg.SetPollingCheck(func() bool { return isPollingEnabled("copilot") })
@@ -1745,30 +1771,7 @@ func run() error {
 		// each poll, so a dashboard toggle takes effect without a daemon restart.
 		// Falls back to the env defaults. The agent fires when it observes a window
 		// in the unstarted state (reset countdown pinned at ~the full window).
-		codexMgr.SetAutoStartCheck(func(quotaName string) bool {
-			field := ""
-			fallback := false
-			switch quotaName {
-			case "five_hour":
-				field, fallback = "auto_start_5h", cfg.CodexAutoStart5h
-			case "seven_day":
-				field, fallback = "auto_start_7d", cfg.CodexAutoStart7d
-			default:
-				return false
-			}
-			v, err := db.GetSetting("provider_settings")
-			if err == nil && v != "" {
-				var ps map[string]map[string]interface{}
-				if json.Unmarshal([]byte(v), &ps) == nil {
-					if codex, ok := ps["codex"]; ok {
-						if setting, ok := codex[field].(string); ok && setting != "" {
-							return setting == "on"
-						}
-					}
-				}
-			}
-			return fallback
-		})
+		codexMgr.SetAutoStartCheck(codexAutoStartCheck(cfg, db))
 	}
 	if antigravityAg != nil {
 		antigravityAg.SetPollingCheck(func() bool { return isPollingEnabled("antigravity") })
@@ -2383,6 +2386,35 @@ func runStop(testMode bool) error {
 		return nil
 	}
 
+	if runtime.GOOS == "darwin" && !testMode && autostartInstalled() {
+		loaded, err := probeLaunchAgent()
+		if err != nil {
+			return fmt.Errorf("stop via launchd: %w", err)
+		}
+		if loaded {
+			if err := stopLaunchAgent(); err != nil {
+				return fmt.Errorf("stop via launchd: %w", err)
+			}
+			fmt.Println("Stopped onwatch via launchd")
+			// A standalone instance started outside launchd can run next to a
+			// loaded but idle job. Bootout leaves it alone, so stop it too.
+			if pid, running := orphanDaemonPID(); running {
+				if !stopOrphanDaemon(pid) {
+					return fmt.Errorf("could not stop standalone onwatch (PID %d)", pid)
+				}
+				fmt.Printf("Stopped standalone onwatch (PID %d)\n", pid)
+			}
+		} else if pid, running := orphanDaemonPID(); running {
+			if !stopOrphanDaemon(pid) {
+				return fmt.Errorf("could not stop standalone onwatch (PID %d)", pid)
+			}
+			fmt.Printf("Stopped standalone onwatch (PID %d)\n", pid)
+		} else {
+			fmt.Println("No running onwatch instance found")
+		}
+		return nil
+	}
+
 	// End the Windows auto-start supervisor first: a stop that lands while it
 	// waits to restart a crashed daemon would otherwise be undone.
 	if !testMode {
@@ -2718,7 +2750,9 @@ func runUpdate() error {
 
 	// Always leave onWatch running the new binary - including when it was not
 	// running before, which is the common case after a reboot.
-	restartAfterUpdate()
+	if err := restartAfterUpdate(); err != nil {
+		return fmt.Errorf("update installed, but restart failed: %w", err)
+	}
 
 	// An update is also the moment to notice that nothing would have brought
 	// onWatch back after that reboot.
@@ -2910,8 +2944,8 @@ func printHelp() {
 	fmt.Println("  MISTRAL_BROWSER_PROFILE Browser profile path/name; optional ::container=ID")
 	fmt.Println("  MISTRAL_RETENTION      How long Mistral history is kept (default 2160h; 0 disables)")
 	fmt.Println("  OLLAMA_API_KEY          Ollama Cloud API key (ollama.com/settings/keys)")
-	fmt.Println("  OLLAMA_MONTHLY_LIMIT    Ollama included usage cap in USD (0 = derive from plan)")
-	fmt.Println("  OLLAMA_RESET_DAY        Ollama reset day of month (1-31; 0 = account anniversary)")
+	fmt.Println("  OLLAMA_MONTHLY_LIMIT    Override monthly included-credit limit in USD (0 = API; legacy windows unaffected)")
+	fmt.Println("  OLLAMA_RESET_DAY        Override monthly credit reset day, 1-31, 00:00 UTC (0 = API; legacy unaffected)")
 	fmt.Println("  META_API_KEY            Meta Muse API key (auto-detected from `muse login` if unset)")
 	fmt.Println("  META_MUSE_MODEL         Muse usage-probe model (default: muse-spark-1.3)")
 	fmt.Println("  MUSE_BASE_URL           Muse API base URL (default: https://api.meta.ai)")

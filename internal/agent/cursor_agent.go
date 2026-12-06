@@ -38,6 +38,7 @@ func cursorTokensEqual(a, b string) bool {
 // cursorCredentialsWritable is a seam over api.CursorCredentialsWritable so
 // tests can force the pre-check outcome without a real token store.
 var cursorCredentialsWritable = api.CursorCredentialsWritable
+var cursorCredentialWritesPending = api.CursorCredentialWritesPending
 
 // cursorRefreshFn is a seam over api.RefreshCursorToken so package tests can
 // point the refresh call at a test server without an exported setter in the
@@ -142,6 +143,9 @@ func (a *CursorAgent) Run(ctx context.Context) error {
 }
 
 func (a *CursorAgent) poll(ctx context.Context) {
+	if cursorCredentialWritesPending() {
+		a.logger.Debug("Cursor credential writes pending; quota polling remains independent")
+	}
 	if a.pollingCheck != nil && !a.pollingCheck() {
 		return
 	}
@@ -360,7 +364,7 @@ func (a *CursorAgent) refreshToken(ctx context.Context, creds *api.CursorCredent
 		a.logger.Debug("Skipping Cursor OAuth refresh - tokens could not be saved earlier")
 		return cursorRefreshOutcome{}
 	}
-	if err := cursorCredentialsWritable(creds.Source); err != nil {
+	if err := cursorCredentialsWritable(creds.Source, creds.RefreshToken); err != nil {
 		// A refresh consumes a one-time refresh token, so never rotate one
 		// whose result could not be persisted.
 		a.logger.Warn("Skipping Cursor OAuth refresh - refreshed tokens could not be saved", "error", err)
