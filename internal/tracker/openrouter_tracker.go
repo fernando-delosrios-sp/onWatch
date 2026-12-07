@@ -200,7 +200,15 @@ func (t *OpenRouterTracker) UsageSummary() (*OpenRouterSummary, error) {
 
 			if latest.Limit != nil && *latest.Limit > 0 {
 				summary.CurrentLimit = *latest.Limit
-				summary.UsagePercent = (latest.Usage / *latest.Limit) * 100
+				used := latest.Usage
+				if latest.LimitRemaining != nil {
+					used = *latest.Limit - *latest.LimitRemaining
+					if used < 0 {
+						used = 0
+					}
+					summary.CurrentUsage = used
+				}
+				summary.UsagePercent = (used / *latest.Limit) * 100
 			}
 
 			// Calculate rate from active cycle timing

@@ -101,37 +101,12 @@ func TestAntigravityThreePoolSplitAndDisabled3P(t *testing.T) {
 	if rGem.UsedShare < 0.39 || rGem.UsedShare > 0.41 {
 		t.Fatalf("expected gemini max used share ~0.40, got %v", rGem.UsedShare)
 	}
-
-	pArgon, _ := rs.GetPool("antigravity-argon")
-	rArgon := reader.ReadProbe(context.Background(), *pArgon, now)
-	if rArgon.Exhausted || len(rArgon.Windows) != 1 {
-		t.Fatalf("expected antigravity-argon 1 window, non-exhausted, got exh=%v len=%d", rArgon.Exhausted, len(rArgon.Windows))
-	}
-	if rArgon.UsedShare < 0.14 || rArgon.UsedShare > 0.16 {
-		t.Fatalf("expected argon used share ~0.15, got %v", rArgon.UsedShare)
-	}
 }
 
-func TestCursorAndGrokQuotaCountFiltering(t *testing.T) {
+func TestGrokQuotaCountFiltering(t *testing.T) {
 	st, rs := openTestRoutingDB(t)
 	db := st.DB()
 	now := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
-
-	// Insert valid cursor snapshot with quota_count=1 followed by empty snapshot quota_count=0
-	res1, err := db.Exec(`INSERT INTO cursor_snapshots (captured_at, account_type, plan_name, quota_count) VALUES (?, 'team', 'enterprise', 1)`, now.Add(-2*time.Minute).Format(time.RFC3339))
-	if err != nil {
-		t.Fatal(err)
-	}
-	id1, _ := res1.LastInsertId()
-	if _, err := db.Exec(`
-		INSERT INTO cursor_quota_values (snapshot_id, quota_name, used, limit_value, utilization, format, resets_at)
-		VALUES (?, 'total_usage', 390.66, 500.0, 78.132, 'dollars', '2026-12-01T00:00:00Z')
-	`, id1); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`INSERT INTO cursor_snapshots (captured_at, account_type, plan_name, quota_count) VALUES (?, 'team', 'enterprise', 0)`, now.Format(time.RFC3339)); err != nil {
-		t.Fatal(err)
-	}
 
 	// Insert grok snapshot quota_count=1 followed by quota_count=0
 	gRes, err := db.Exec(`INSERT INTO grok_snapshots (captured_at, quota_count) VALUES (?, 1)`, now.Add(-time.Minute).Format(time.RFC3339))
@@ -151,12 +126,6 @@ func TestCursorAndGrokQuotaCountFiltering(t *testing.T) {
 
 	reader := NewSQLiteProbeReader(db)
 
-	pCur, _ := rs.GetPool("cursor")
-	rCur := reader.ReadProbe(context.Background(), *pCur, now)
-	if !rCur.HasSpendData || rCur.SpentUSD != 390.66 {
-		t.Fatalf("expected cursor spent=390.66 from quota_count>0 row, got %+v", rCur)
-	}
-
 	pGrok, _ := rs.GetPool("xai")
 	rGrok := reader.ReadProbe(context.Background(), *pGrok, now)
 	if !rGrok.HasQuotaUsage || rGrok.UsedShare != 0.86 {
@@ -169,15 +138,13 @@ func TestPAYGPoolCapPersistsAndGovernsGauge(t *testing.T) {
 	db := st.DB()
 	now := time.Date(2026, 11, 18, 11, 0, 0, 0, time.UTC)
 
-	for _, id := range []string{"chutes", "openrouter-payg"} {
-		p, err := rs.GetPool(id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		p.CapUSD = 5.0
-		if err := rs.UpsertPool(*p); err != nil {
-			t.Fatal(err)
-		}
+	p, err := rs.GetPool("openrouter")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.CapUSD = 5.0
+	if err := rs.UpsertPool(*p); err != nil {
+		t.Fatal(err)
 	}
 
 	// Re-open store to verify migration does not wipe user-configured cap_usd=5.
@@ -185,19 +152,12 @@ func TestPAYGPoolCapPersistsAndGovernsGauge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-open routing.NewStore: %v", err)
 	}
-	pChutes, _ := rs2.GetPool("chutes")
-	if pChutes.CapUSD != 5.0 {
-		t.Fatalf("expected chutes cap_usd=5.0 after migration, got %v", pChutes.CapUSD)
-	}
-	pOR, _ := rs2.GetPool("openrouter-payg")
+	pOR, _ := rs2.GetPool("openrouter")
 	if pOR.CapUSD != 5.0 {
-		t.Fatalf("expected openrouter-payg cap_usd=5.0 after migration, got %v", pOR.CapUSD)
+		t.Fatalf("expected openrouter cap_usd=5.0 after migration, got %v", pOR.CapUSD)
 	}
 
-	// Seed chutes_snapshots ($4.9635 remaining) and openrouter_snapshots ($30 credits, $26 usage => $4 avail)
-	if _, err := db.Exec(`INSERT INTO chutes_snapshots (captured_at, used_usd, limit_usd, used_percent, balance_usd, model_count) VALUES (?, 0, 0, 0, 4.9635, 19)`, now.Format(time.RFC3339)); err != nil {
-		t.Fatal(err)
-	}
+	// Seed openrouter_snapshots ($30 credits, $26 usage => $4 avail)
 	if _, err := db.Exec(`INSERT INTO openrouter_snapshots (captured_at, usage, usage_monthly, account_total_credits, account_total_usage) VALUES (?, 0, 26, 30, 26)`, now.Format(time.RFC3339)); err != nil {
 		t.Fatal(err)
 	}
@@ -212,10 +172,7 @@ func TestPAYGPoolCapPersistsAndGovernsGauge(t *testing.T) {
 		byID[s.Pool.ID] = s
 	}
 
-	if cs := byID["chutes"]; cs.EffectiveCapUSD != 5.0 || cs.EffectiveSpentUSD < 0.036 || cs.EffectiveSpentUSD > 0.037 {
-		t.Fatalf("unexpected chutes routing status: cap=%v spent=%v", cs.EffectiveCapUSD, cs.EffectiveSpentUSD)
-	}
-	if os := byID["openrouter-payg"]; os.EffectiveCapUSD != 5.0 || os.EffectiveSpentUSD != 1.0 {
-		t.Fatalf("unexpected openrouter-payg routing status: cap=%v spent=%v", os.EffectiveCapUSD, os.EffectiveSpentUSD)
+	if os := byID["openrouter"]; os.EffectiveCapUSD != 5.0 || os.EffectiveSpentUSD != 1.0 {
+		t.Fatalf("unexpected openrouter routing status: cap=%v spent=%v", os.EffectiveCapUSD, os.EffectiveSpentUSD)
 	}
 }

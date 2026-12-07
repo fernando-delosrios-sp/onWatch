@@ -108,6 +108,7 @@ func (a *GoogleAIStudioAgent) poll(ctx context.Context) {
 	a.logger.Info("Google AI Studio poll complete",
 		"models", snap.ModelCount,
 		"requests_24h", snap.Requests24h,
+		"spent_usd", snap.SpentUSD,
 		"cap_usd", snap.CapUSD,
 	)
 }

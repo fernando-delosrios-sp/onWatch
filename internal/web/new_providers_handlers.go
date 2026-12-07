@@ -76,6 +76,9 @@ func (h *Handler) providerModels(w http.ResponseWriter, r *http.Request, provide
 		}
 		models, err = api.NewGoogleAIStudioClient(h.config.GoogleAIStudioAPIKey, h.config.GoogleAIStudioProject, h.config.GoogleAIStudioCapUSD, h.logger, opts...).FetchModels(ctx)
 
+	case "openrouter":
+		models, err = api.NewOpenRouterClient(h.config.OpenRouterAPIKey, h.logger).FetchModels(ctx)
+
 	default:
 		respondJSON(w, http.StatusNotFound, map[string]interface{}{"error": "model discovery not supported for provider: " + provider})
 		return
@@ -145,6 +148,9 @@ func (h *Handler) buildChutesCurrent() map[string]interface{} {
 	if capUSD <= 0 {
 		capUSD = h.routingPoolCapUSD("chutes")
 	}
+	if capUSD <= 0 && latest.BalanceUSD > 0 {
+		capUSD = latest.BalanceUSD + math.Max(0, latest.UsedUSD)
+	}
 
 	remaining := latest.BalanceUSD
 	if remaining < 0 {
@@ -195,7 +201,8 @@ func (h *Handler) buildChutesCurrent() map[string]interface{} {
 		"usedUsd":          usedUSD,
 		"limitUsd":         capUSD,
 		"percent":          util,
-		"cardPercent":      good,
+		"usagePercent":     util,
+		"cardPercent":      util,
 		"remainingPercent": good,
 		"balanceUsd":       latest.BalanceUSD,
 		"remaining":        remaining,
@@ -214,6 +221,7 @@ func (h *Handler) buildChutesCurrent() map[string]interface{} {
 		}
 	}
 	resp["credits"] = credits
+	applyDisplayModeToResponse(resp, h.getDisplayMode("chutes"))
 	return resp
 }
 
@@ -234,10 +242,14 @@ func (h *Handler) historyChutes(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]interface{}, 0, len(snaps))
 	for _, s := range snaps {
+		limitUSD := s.LimitUSD
+		if limitUSD <= 0 && s.BalanceUSD > 0 {
+			limitUSD = s.BalanceUSD + math.Max(0, s.UsedUSD)
+		}
 		out = append(out, map[string]interface{}{
 			"capturedAt":  s.CapturedAt.Format(time.RFC3339),
 			"usedUsd":     s.UsedUSD,
-			"limitUsd":    s.LimitUSD,
+			"limitUsd":    limitUSD,
 			"usedPercent": s.UsedPercent,
 			"balanceUsd":  s.BalanceUSD,
 			"modelCount":  s.ModelCount,
@@ -408,6 +420,7 @@ func (h *Handler) buildGoogleAIStudioCurrent() map[string]interface{} {
 			"requests24h": int64(0),
 			"capUsd":      capUSD,
 			"spentUsd":    0.0,
+			"currency":    "USD",
 			"modelCount":  0,
 			"keyValid":    false,
 			"status":      "healthy",
@@ -427,13 +440,18 @@ func (h *Handler) buildGoogleAIStudioCurrent() map[string]interface{} {
 	} else if latest.CapUSD > 0 && latest.SpentUSD >= latest.CapUSD*0.8 {
 		status = "warning"
 	}
+	currency := latest.Currency
+	if currency == "" {
+		currency = "USD"
+	}
 	resp["aistudio"] = map[string]interface{}{
 		"name":        "Google AI Studio",
-		"description": "Google AI Studio models, GCP request count & voucher cap",
+		"description": "Google AI Studio models & monthly spend cap",
 		"project":     latest.Project,
 		"requests24h": latest.Requests24h,
 		"capUsd":      latest.CapUSD,
 		"spentUsd":    latest.SpentUSD,
+		"currency":    currency,
 		"modelCount":  latest.ModelCount,
 		"keyValid":    latest.KeyValid,
 		"status":      status,
@@ -463,6 +481,7 @@ func (h *Handler) historyGoogleAIStudio(w http.ResponseWriter, r *http.Request) 
 			"requests24h": s.Requests24h,
 			"capUsd":      s.CapUSD,
 			"spentUsd":    s.SpentUSD,
+			"currency":    s.Currency,
 			"modelCount":  s.ModelCount,
 		})
 	}
@@ -499,20 +518,28 @@ func (h *Handler) buildGoogleAIStudioInsights() map[string]interface{} {
 	if aistudio != nil {
 		spent, _ := aistudio["spentUsd"].(float64)
 		capUSD, _ := aistudio["capUsd"].(float64)
+		currency, _ := aistudio["currency"].(string)
+		sym := "$"
+		switch currency {
+		case "EUR":
+			sym = "€"
+		case "GBP":
+			sym = "£"
+		}
 		reqs, _ := aistudio["requests24h"].(int64)
 		models, _ := aistudio["modelCount"].(int)
 		status, _ := aistudio["status"].(string)
 
 		stats = append(stats,
-			map[string]interface{}{"label": "Tracked Spend", "value": fmt.Sprintf("$%.2f / $%.2f", spent, capUSD)},
+			map[string]interface{}{"label": "Monthly Spend", "value": fmt.Sprintf("%s%.2f / %s%.2f", sym, spent, sym, capUSD)},
 			map[string]interface{}{"label": "24h Requests", "value": fmt.Sprintf("%d", reqs)},
 			map[string]interface{}{"label": "Available Models", "value": fmt.Sprintf("%d", models)},
 		)
 
-		msg := fmt.Sprintf("Voucher spend is $%.2f of $%.2f monthly cap with %d requests in the last 24h across %d models.", spent, capUSD, reqs, models)
+		msg := fmt.Sprintf("Monthly spend is %s%.2f of %s%.2f cap with %d requests in the last 24h across %d models.", sym, spent, sym, capUSD, reqs, models)
 		insights = append(insights, map[string]interface{}{
 			"key":      "voucher_summary",
-			"title":    "Voucher & API Usage",
+			"title":    "Monthly Spend Cap",
 			"message":  msg,
 			"severity": status,
 		})

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -33,6 +34,7 @@ const (
 
 	agyReadinessTimeout = 90 * time.Second
 	agyReadinessPoll    = 2 * time.Second
+	agyUsageCmdTimeout  = 15 * time.Second
 	agyDefaultWarmTTL   = 5 * time.Minute
 	agyMaxFailures      = 2
 )
@@ -56,9 +58,10 @@ type agySession struct {
 // relaunched on failure, and reaped on shutdown. Only the process this runner
 // launched is ever killed - a user's own interactive agy is never touched.
 type AntigravityCLIRunner struct {
-	logger  *slog.Logger
-	client  *AntigravityClient
-	warmTTL time.Duration
+	logger      *slog.Logger
+	client      *AntigravityClient
+	warmTTL     time.Duration
+	runUsageCmd func(ctx context.Context, binPath string) ([]byte, error)
 
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
@@ -78,12 +81,19 @@ func NewAntigravityCLIRunner(logger *slog.Logger) *AntigravityCLIRunner {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &AntigravityCLIRunner{
-		logger:     logger.With("component", "antigravity-cli"),
-		client:     NewAntigravityClient(logger),
-		warmTTL:    agyDefaultWarmTTL,
-		rootCtx:    ctx,
-		rootCancel: cancel,
+		logger:      logger.With("component", "antigravity-cli"),
+		client:      NewAntigravityClient(logger),
+		warmTTL:     agyDefaultWarmTTL,
+		runUsageCmd: defaultRunAgyUsageCmd,
+		rootCtx:     ctx,
+		rootCancel:  cancel,
 	}
+}
+
+func defaultRunAgyUsageCmd(ctx context.Context, binPath string) ([]byte, error) {
+	cmdCtx, cancel := context.WithTimeout(ctx, agyUsageCmdTimeout)
+	defer cancel()
+	return exec.CommandContext(cmdCtx, binPath, "usage", "--json").CombinedOutput()
 }
 
 // resolveAgyPath locates the agy binary, honoring an explicit override before
@@ -131,12 +141,29 @@ func resolveAgyPath() (string, error) {
 	return "", ErrAgyBinaryNotFound
 }
 
-// Fetch ensures a ready agy session and returns a CLI-sourced snapshot.
+// Fetch returns a CLI-sourced snapshot. It prefers `agy usage --json` (fast,
+// non-interactive, no warm process) and falls back to the managed PTY session
+// for older agy binaries that lack the `usage` subcommand.
 func (r *AntigravityCLIRunner) Fetch(ctx context.Context) (*AntigravitySnapshot, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if err := r.ensureLocked(ctx); err != nil {
+	binPath, err := resolveAgyPath()
+	if err != nil {
+		return nil, err
+	}
+
+	if snap, uerr := r.fetchUsageCLI(ctx, binPath); uerr == nil {
+		r.failures = 0
+		r.lastUsed = time.Now()
+		return snap, nil
+	} else if errors.Is(uerr, ErrAntigravityNotAuthenticated) {
+		return nil, uerr
+	} else {
+		r.logger.Debug("agy usage --json unavailable, falling back to managed PTY", "error", uerr)
+	}
+
+	if err := r.ensureLocked(ctx, binPath); err != nil {
 		r.recordFailureLocked()
 		return nil, err
 	}
@@ -146,6 +173,9 @@ func (r *AntigravityCLIRunner) Fetch(ctx context.Context) (*AntigravitySnapshot,
 	if err != nil || status != http.StatusOK {
 		r.recordFailureLocked()
 		if err == nil {
+			if isAgyNotAuthenticated(summary) {
+				return nil, ErrAntigravityNotAuthenticated
+			}
 			err = fmt.Errorf("antigravity cli: quota summary status %d", status)
 		}
 		return nil, err
@@ -184,18 +214,46 @@ func (r *AntigravityCLIRunner) Fetch(ctx context.Context) (*AntigravitySnapshot,
 	return snap, nil
 }
 
+func (r *AntigravityCLIRunner) fetchUsageCLI(ctx context.Context, binPath string) (*AntigravitySnapshot, error) {
+	run := r.runUsageCmd
+	if run == nil {
+		run = defaultRunAgyUsageCmd
+	}
+	out, err := run(ctx, binPath)
+	if isAgyNotAuthenticated(out) {
+		return nil, ErrAntigravityNotAuthenticated
+	}
+	if idx := bytes.IndexByte(out, '{'); idx > 0 {
+		out = out[idx:]
+	}
+	models, perr := ParseAgyUsageJSON(out)
+	if perr != nil {
+		if err != nil {
+			return nil, fmt.Errorf("agy usage --json: %w", err)
+		}
+		return nil, perr
+	}
+	return &AntigravitySnapshot{
+		CapturedAt: time.Now(),
+		Source:     AntigravitySourceCLI,
+		Models:     models,
+		RawJSON:    string(out),
+	}, nil
+}
+
+func isAgyNotAuthenticated(body []byte) bool {
+	lower := strings.ToLower(string(body))
+	return strings.Contains(lower, "not logged into antigravity") ||
+		strings.Contains(lower, "not authenticated")
+}
+
 // ensureLocked guarantees a live, responsive session, relaunching if needed.
 // Caller must hold r.mu.
-func (r *AntigravityCLIRunner) ensureLocked(ctx context.Context) error {
+func (r *AntigravityCLIRunner) ensureLocked(ctx context.Context, binPath string) error {
 	if r.sess != nil && r.sessionHealthy(ctx) {
 		return nil
 	}
 	r.teardownLocked()
-
-	binPath, err := resolveAgyPath()
-	if err != nil {
-		return err
-	}
 
 	sess, err := r.launch(binPath)
 	if err != nil {
@@ -270,8 +328,13 @@ func (r *AntigravityCLIRunner) awaitReady(ctx context.Context, sess *agySession)
 		ports, err := r.client.discoverPorts(ctx, pid)
 		if err == nil && len(ports) > 0 {
 			if conn, _ := r.client.probeForConnectAPI(ctx, ports, sess.csrfToken); conn != nil {
-				if _, status, perr := r.post(ctx, conn, agyQuotaSummaryRPC); perr == nil && status == http.StatusOK {
-					return conn, nil
+				if body, status, perr := r.post(ctx, conn, agyQuotaSummaryRPC); perr == nil {
+					if status == http.StatusOK {
+						return conn, nil
+					}
+					if isAgyNotAuthenticated(body) {
+						return nil, ErrAntigravityNotAuthenticated
+					}
 				}
 			}
 		}

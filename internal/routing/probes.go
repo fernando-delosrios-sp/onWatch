@@ -8,6 +8,8 @@ import (
 	"math"
 	"strings"
 	"time"
+
+	"github.com/onllm-dev/onwatch/v2/internal/api"
 )
 
 // ProbeReading captures normalized quota and spend telemetry for a single pool.
@@ -160,20 +162,10 @@ func (r *SQLiteProbeReader) ReadProbe(ctx context.Context, p Pool, now time.Time
 		}
 	case "antigravity_3p":
 		return r.readAntigravityPool(ctx, now, "3p", p.WindowHours)
-	case "antigravity_argon":
-		return r.readAntigravityPool(ctx, now, "argon", p.WindowHours)
 	case "antigravity_gemini":
 		return r.readAntigravityPool(ctx, now, "gemini", p.WindowHours)
-	case "antigravity_flash":
-		return r.readAntigravityPool(ctx, now, "flash", p.WindowHours)
 	case "grok":
 		return r.readGrokPool(ctx, p, now)
-	case "anthropic":
-		return r.readStandardQuotaPool(ctx, p, now, "anthropic_snapshots", "anthropic_quota_values")
-	case "codex":
-		return r.readStandardQuotaPool(ctx, p, now, "codex_snapshots", "codex_quota_values")
-	case "cursor":
-		return r.readCursorPool(ctx, p, now)
 	case "chutes":
 		return r.readRoutingProbePool(ctx, p, now, "Chutes API")
 	case "openrouter":
@@ -782,80 +774,88 @@ func (r *SQLiteProbeReader) readRoutingProbePool(ctx context.Context, p Pool, no
 }
 
 func (r *SQLiteProbeReader) readOpenRouterPool(ctx context.Context, p Pool, now time.Time) ProbeReading {
-	// Prefer a dedicated PAYG key probe in routing_probe_snapshots if configured.
+	// Prefer a dedicated OpenRouter key probe in routing_probe_snapshots if configured.
 	reading := r.readRoutingProbePool(ctx, p, now, "OpenRouter")
 	if reading.ProbeStatus == "ok" {
 		return reading
 	}
 
-	// Surface account-wide credit balance from openrouter_snapshots if available.
+	// Fall back to the same openrouter_snapshots meter the dashboard uses.
 	var capturedAtStr string
-	var usageMonthly float64
+	var usage, usageMonthly float64
+	var creditLimit, limitRemaining sql.NullFloat64
 	var acctCredits, acctUsage sql.NullFloat64
 	if err := r.db.QueryRowContext(ctx, `
-		SELECT captured_at, usage_monthly, account_total_credits, account_total_usage
+		SELECT captured_at, usage, usage_monthly, credit_limit, limit_remaining,
+		       account_total_credits, account_total_usage
 		FROM openrouter_snapshots
 		ORDER BY id DESC
 		LIMIT 1
-	`).Scan(&capturedAtStr, &usageMonthly, &acctCredits, &acctUsage); err == nil {
+	`).Scan(&capturedAtStr, &usage, &usageMonthly, &creditLimit, &limitRemaining, &acctCredits, &acctUsage); err == nil {
 		reading.LastPolledAt = parseTimeFlexible(capturedAtStr)
 		reading.ProbeStatus = "ok"
 
+		var limitPtr, remPtr *float64
+		if creditLimit.Valid && creditLimit.Float64 > 0 {
+			v := creditLimit.Float64
+			limitPtr = &v
+		}
+		if limitRemaining.Valid {
+			v := limitRemaining.Float64
+			remPtr = &v
+		}
+		var account *api.OpenRouterAccountCredits
 		if acctCredits.Valid && acctCredits.Float64 > 0 && acctUsage.Valid {
-			credits := acctCredits.Float64
-			usage := acctUsage.Float64
-			avail := math.Max(0, credits-usage)
-
-			if p.CapUSD > 0 {
-				availOfCap := math.Min(avail, p.CapUSD)
-				spentOfCap := math.Max(0, p.CapUSD-availOfCap)
-				share := clampFloat(spentOfCap/p.CapUSD, 0, 1)
-
-				reading.HasQuotaUsage = true
-				reading.HasSpendData = true
-				reading.LimitUSD = p.CapUSD
-				reading.SpentUSD = spentOfCap
-				reading.UsedShare = share
-				reading.Exhausted = avail <= 0.0001
-				reading.ProbeSummary = fmt.Sprintf("OpenRouter credits: $%.2f / $%.2f (%.0f%%, $%.2f available)", spentOfCap, p.CapUSD, share*100, avail)
-
-				reading.Windows = []QuotaWindow{
-					{
-						Name:        "openrouter-credits",
-						UsedPercent: share * 100,
-						UsedUSD:     spentOfCap,
-						LimitUSD:    p.CapUSD,
-						UsedShare:   share,
-						Exhausted:   avail <= 0.0001,
-					},
-				}
-				return reading
+			account = &api.OpenRouterAccountCredits{
+				TotalCredits: acctCredits.Float64,
+				TotalUsage:   acctUsage.Float64,
 			}
+		}
 
-			share := clampFloat(usage/credits, 0, 1)
-
+		budget := api.ComputeOpenRouterBudget(usage, limitPtr, remPtr, account, p.CapUSD)
+		if budget.HasLimit && budget.Limit > 0 {
+			share := clampFloat(budget.Usage/budget.Limit, 0, 1)
+			displayLimit := budget.Limit
+			displayUsed := budget.Usage
+			if budget.Cap > 0 {
+				availOfCap := math.Min(budget.Remaining, budget.Cap)
+				spentOfCap := math.Max(0, budget.Cap-availOfCap)
+				share = clampFloat(spentOfCap/budget.Cap, 0, 1)
+				displayUsed = spentOfCap
+				displayLimit = budget.Cap
+			}
+			start, end := CycleBounds(now, p.ResetCycle, p.ResetDay)
+			elapsed := 0.5
+			if end.After(start) {
+				elapsed = clampFloat(float64(now.UTC().Sub(start))/float64(end.Sub(start)), 0, 1)
+			}
 			reading.HasQuotaUsage = true
 			reading.HasSpendData = true
-			reading.LimitUSD = credits
-			reading.SpentUSD = usage
+			reading.LimitUSD = displayLimit
+			reading.SpentUSD = displayUsed
 			reading.UsedShare = share
-			reading.Exhausted = avail <= 0.0001
-			reading.ProbeSummary = fmt.Sprintf("OpenRouter credits: $%.2f / $%.2f (%.0f%%, $%.2f available)", usage, credits, share*100, avail)
-
+			reading.ElapsedShare = elapsed
+			reading.Exhausted = budget.Remaining <= 0.0001
+			reading.ResetsAt = &end
+			reading.ProbeSummary = fmt.Sprintf("OpenRouter key limit: $%.2f / $%.2f (%.0f%%, $%.2f remaining)", displayUsed, displayLimit, share*100, budget.Remaining)
+			if budget.Source == "account" {
+				reading.ProbeSummary = fmt.Sprintf("OpenRouter account: $%.2f / $%.2f (%.0f%%, $%.2f remaining)", displayUsed, displayLimit, share*100, budget.Remaining)
+			}
 			reading.Windows = []QuotaWindow{
 				{
-					Name:        "openrouter-credits",
-					UsedPercent: share * 100,
-					UsedUSD:     usage,
-					LimitUSD:    credits,
-					UsedShare:   share,
-					Exhausted:   avail <= 0.0001,
+					Name:         "openrouter-limit",
+					UsedPercent:  share * 100,
+					UsedUSD:      displayUsed,
+					LimitUSD:     displayLimit,
+					ElapsedShare: elapsed,
+					UsedShare:    share,
+					Exhausted:    budget.Remaining <= 0.0001,
 				},
 			}
 			return reading
 		}
 
-		reading.ProbeSummary = fmt.Sprintf("Tracked PAYG spend $%.2f / $%.2f (OR acct monthly $%.2f)", reading.SpentUSD, p.CapUSD, usageMonthly)
+		reading.ProbeSummary = fmt.Sprintf("Tracked OpenRouter spend $%.2f / $%.2f (monthly $%.2f)", reading.SpentUSD, p.CapUSD, usageMonthly)
 	}
 	return reading
 }

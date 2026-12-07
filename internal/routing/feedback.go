@@ -288,32 +288,14 @@ func (e *Engine) resolveFeedbackTarget(in FeedbackInput) (string, *RouteModel) {
 
 	// Fallback provider/harness alias mapping.
 	switch strings.ToLower(provider) {
-	case "nvidia":
-		return "nvidia-free", nil
 	case "grok", "xai":
 		return "xai", nil
-	case "anthropic", "claude", "claudeagent":
-		return "claude", nil
-	case "openai", "codex", "openai-codex":
-		return "codex", nil
-	case "cursor":
-		return "cursor", nil
-	case "google-ai-studio", "google":
-		return "google-ai-studio", nil
-	case "chutes":
-		return "chutes", nil
 	case "openrouter":
-		return "openrouter-payg", nil
+		return "openrouter", nil
 	}
 	switch strings.ToLower(harness) {
 	case "grok":
 		return "xai", nil
-	case "claudeagent":
-		return "claude", nil
-	case "codex":
-		return "codex", nil
-	case "cursor":
-		return "cursor", nil
 	case "antigravity":
 		return "antigravity-3p", nil
 	}

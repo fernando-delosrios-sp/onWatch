@@ -297,6 +297,26 @@ func (e *Engine) SelectRouteWithOptions(ctx context.Context, opts RouteOptions, 
 	}
 
 	normalizedHarnesses, harnessSet := normalizeHarnesses(opts.Harnesses)
+	if len(normalizedHarnesses) > 0 && e.store != nil {
+		resolvedOut := make([]string, 0, len(normalizedHarnesses))
+		resolvedSet := make(map[string]bool, len(normalizedHarnesses))
+		for _, h := range normalizedHarnesses {
+			resolved, enabled := e.store.ResolveT3Provider(h)
+			if !enabled || resolved == "" {
+				continue
+			}
+			if !resolvedSet[resolved] {
+				resolvedSet[resolved] = true
+				resolvedOut = append(resolvedOut, resolved)
+			}
+		}
+		normalizedHarnesses = resolvedOut
+		harnessSet = resolvedSet
+		if len(normalizedHarnesses) == 0 {
+			// All requested T3 providers are disabled; ensure no models match.
+			harnessSet = map[string]bool{"__none__": true}
+		}
+	}
 	tiers := make(map[Tier][]CandidateModel, len(targetTiers))
 	tierSelections := make(map[Tier]TierSelection, len(targetTiers))
 	stickyHonored := false
@@ -500,9 +520,8 @@ func pickHarnessCandidates(poolModels []RouteModel, st PoolStatus) (string, []Ca
 	for _, m := range chosen {
 		modelID := m.ModelID
 		provider := m.Provider
-		if m.Provider == "openrouter" || st.Pool.RoutingProvider == "openrouter" {
-			modelID = GenerateOpenRouterModel(m.Provider, m.ModelID)
-			provider = "openrouter"
+		if provider == "" {
+			provider = st.Pool.ID
 		}
 		inCost := m.InputCostPer1M
 		outCost := m.OutputCostPer1M

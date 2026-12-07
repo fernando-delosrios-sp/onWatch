@@ -341,6 +341,9 @@ func (u *Updater) Apply() error {
 	if u.currentVersion == "dev" || u.currentVersion == "" {
 		return fmt.Errorf("update.Apply: cannot update dev build")
 	}
+	if strings.Contains(u.currentVersion, "-custom") {
+		return fmt.Errorf("update.Apply: cannot update custom build")
+	}
 
 	// Force a fresh check (bypass cache) to avoid stale version data
 	u.mu.Lock()

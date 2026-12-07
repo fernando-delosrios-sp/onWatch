@@ -34,7 +34,6 @@ type CatalogPoolYAML struct {
 	PaceSlack        float64      `yaml:"pace_slack,omitempty" json:"pace_slack,omitempty"`
 	Weight           int          `yaml:"weight,omitempty" json:"weight,omitempty"`
 	ProbeSource      string       `yaml:"probe_source,omitempty" json:"probe_source,omitempty"`
-	RoutingProvider  string       `yaml:"routing_provider,omitempty" json:"routing_provider,omitempty"`
 	InputCostPer1M   float64      `yaml:"input_cost_per_1m,omitempty" json:"input_cost_per_1m,omitempty"`
 	OutputCostPer1M  float64      `yaml:"output_cost_per_1m,omitempty" json:"output_cost_per_1m,omitempty"`
 	Notes            string       `yaml:"notes,omitempty" json:"notes,omitempty"`
@@ -99,7 +98,6 @@ func (e *Engine) BuildCatalog(now time.Time) (*CatalogYAML, error) {
 			PaceSlack:        p.PaceSlack,
 			Weight:           p.Weight,
 			ProbeSource:      p.ProbeSource,
-			RoutingProvider:  p.RoutingProvider,
 			InputCostPer1M:   p.InputCostPer1M,
 			OutputCostPer1M:  p.OutputCostPer1M,
 			Notes:            p.Notes,
@@ -205,9 +203,6 @@ func (e *Engine) ImportCatalog(cat *CatalogYAML) error {
 		if cp.ProbeSource != "" {
 			p.ProbeSource = cp.ProbeSource
 		}
-		if cp.RoutingProvider != "" {
-			p.RoutingProvider = cp.RoutingProvider
-		}
 		if cp.InputCostPer1M > 0 {
 			p.InputCostPer1M = cp.InputCostPer1M
 		}
@@ -276,16 +271,7 @@ func (e *Engine) ImportCatalog(cat *CatalogYAML) error {
 				inCost = targetPool.InputCostPer1M
 				outCost = targetPool.OutputCostPer1M
 			}
-			if targetPool.RoutingProvider == "openrouter" {
-				modelID = GenerateOpenRouterModel(provider, modelID)
-				if provider == "" {
-					provider = "openrouter"
-				}
-			}
 			overlay := strings.TrimSpace(entry.Overlay)
-			if strings.HasPrefix(overlay, "@preset/") {
-				overlay = ""
-			}
 			models = append(models, RouteModel{
 				Tier:                 tier,
 				PoolID:               poolID,
@@ -321,37 +307,20 @@ func (e *Engine) ImportCatalogYAML(data []byte) error {
 
 func inferPoolFromCatalogEntry(entry CatalogModelYAML) string {
 	switch strings.ToLower(strings.TrimSpace(entry.Billing)) {
-	case "free":
-		return "nvidia-free"
 	case "payg":
-		return "openrouter-payg"
+		return "openrouter"
 	}
 	switch strings.ToLower(strings.TrimSpace(entry.Provider)) {
-	case "nvidia":
-		return "nvidia-free"
-	case "chutes":
-		return "chutes"
-	case "google-ai-studio":
-		return "google-ai-studio"
 	case "xai", "grok":
 		return "xai"
-	case "cursor":
-		return "cursor"
-	case "anthropic", "claudeagent":
-		return "claude"
-	case "openai", "codex":
-		return "codex"
 	case "antigravity":
 		idLower := strings.ToLower(entry.ID)
-		if strings.Contains(idLower, "argon") {
-			return "antigravity-argon"
-		}
 		if strings.Contains(idLower, "gemini") || strings.Contains(idLower, "flash") || strings.Contains(idLower, "hydrogen") {
 			return "antigravity-gemini"
 		}
 		return "antigravity-3p"
 	default:
-		return "openrouter-payg"
+		return "openrouter"
 	}
 }
 

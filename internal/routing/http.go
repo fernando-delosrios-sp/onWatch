@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -54,20 +55,22 @@ func (s *Service) Start(ctx context.Context) {
 
 // Handler serves the routing HTTP API and embedded /routing UI.
 type Handler struct {
-	engine  *Engine
-	store   *Store
-	poller  *Poller
-	pageTpl *template.Template
+	engine       *Engine
+	store        *Store
+	poller       *Poller
+	pageTpl      *template.Template
+	assetVersion string
 }
 
 // NewHandler constructs a routing HTTP Handler.
 func NewHandler(engine *Engine, store *Store, poller *Poller) *Handler {
 	tpl := template.Must(template.ParseFS(uiFS, "ui/routing.html"))
 	return &Handler{
-		engine:  engine,
-		store:   store,
-		poller:  poller,
-		pageTpl: tpl,
+		engine:       engine,
+		store:        store,
+		poller:       poller,
+		pageTpl:      tpl,
+		assetVersion: strconv.FormatInt(time.Now().Unix(), 10),
 	}
 }
 
@@ -99,6 +102,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, basePath string) {
 	mux.HandleFunc(p("/api/routing/pools/"), h.PoolsSubroute)
 	mux.HandleFunc(p("/api/routing/models"), h.Models)
 	mux.HandleFunc(p("/api/routing/models/"), h.ModelByID)
+	mux.HandleFunc(p("/api/routing/providers"), h.Providers)
 	mux.HandleFunc(p("/api/routing/excluded"), h.Excluded)
 	mux.HandleFunc(p("/api/routing/settings"), h.Settings)
 }
@@ -109,12 +113,18 @@ func (h *Handler) servePage(w http.ResponseWriter, r *http.Request, basePath str
 		return
 	}
 	var buf bytes.Buffer
-	if err := h.pageTpl.Execute(&buf, struct{ BasePath string }{BasePath: basePath}); err != nil {
+	if err := h.pageTpl.Execute(&buf, struct {
+		BasePath     string
+		AssetVersion string
+	}{
+		BasePath:     basePath,
+		AssetVersion: h.assetVersion,
+	}); err != nil {
 		http.Error(w, "template error", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 	_, _ = w.Write(buf.Bytes())
 }
 
@@ -125,21 +135,19 @@ func (h *Handler) serveAsset(w http.ResponseWriter, name, contentType string) {
 		return
 	}
 	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 	_, _ = w.Write(data)
 }
 
-// Route handles GET /api/route?harnesses=...&tier=...&pool=...&exclude=...&exclude_free=true
+// Route handles GET /api/route?providers=...&tier=...&pool=...&exclude=...&exclude_free=true
+// Legacy ?harnesses= / ?harness= query params are still accepted as aliases for providers.
 func (h *Handler) Route(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
 	q := r.URL.Query()
-	harnesses := q["harnesses"]
-	if raw := q.Get("harness"); raw != "" {
-		harnesses = append(harnesses, raw)
-	}
+	providers := collectProviderQuery(q)
 	var tier Tier
 	if rawTier := strings.TrimSpace(q.Get("tier")); rawTier != "" {
 		t := Tier(strings.ToLower(rawTier))
@@ -151,7 +159,7 @@ func (h *Handler) Route(w http.ResponseWriter, r *http.Request) {
 	}
 	excludeFree := parseBoolQueryParam(q.Get("exclude_free")) || parseBoolQueryParam(q.Get("excludeFree"))
 	opts := RouteOptions{
-		Harnesses:   harnesses,
+		Harnesses:   providers,
 		Tier:        tier,
 		StickyPool:  strings.TrimSpace(q.Get("pool")),
 		Exclude:     q["exclude"],
@@ -276,8 +284,8 @@ func (h *Handler) State(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
-	harnesses := r.URL.Query()["harnesses"]
-	route, err := h.engine.SelectRoute(r.Context(), harnesses, now)
+	providers := collectProviderQuery(r.URL.Query())
+	route, err := h.engine.SelectRoute(r.Context(), providers, now)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -297,6 +305,10 @@ func (h *Handler) State(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	providersList, err := h.store.ListT3Providers(true)
+	if err != nil {
+		providersList = nil
+	}
 	var probeSettings ProbeSettings
 	if h.poller != nil {
 		probeSettings = h.poller.GetProbeSettings()
@@ -306,6 +318,7 @@ func (h *Handler) State(w http.ResponseWriter, r *http.Request) {
 		"route":           route,
 		"pools":           route.Pools,
 		"models":          models,
+		"providers":       providersList,
 		"excluded_models": excluded,
 		"recent_feedback": feedback,
 		"probe_settings":  probeSettings,
@@ -400,9 +413,13 @@ func (h *Handler) PoolsSubroute(w http.ResponseWriter, r *http.Request) {
 		if p.InnerWindowHours == 0 && existing.InnerWindowHours > 0 {
 			p.InnerWindowHours = existing.InnerWindowHours
 		}
-		// Built-in integrated pools have locked categories
+		// Built-in integrated pools have locked categories, except openrouter which can be allowance or payg.
 		if existing.IsBuiltinPool() {
-			p.Category = existing.Category
+			if (poolID == "openrouter" || poolID == "openrouter-payg") && (p.Category == CategoryAllowance || p.Category == CategoryPAYG) {
+				// allow openrouter category toggle between allowance and payg
+			} else {
+				p.Category = existing.Category
+			}
 		}
 	}
 	p.UpdatedAt = time.Now().UTC()
@@ -477,6 +494,47 @@ func (h *Handler) ModelByID(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
+}
+
+// Providers handles GET /api/routing/providers — enabled local T3 providerInstances.
+func (h *Handler) Providers(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	enabledOnly := true
+	if raw := strings.TrimSpace(r.URL.Query().Get("all")); raw != "" {
+		enabledOnly = !parseBoolQueryParam(raw)
+	}
+	list, err := h.store.ListT3Providers(enabledOnly)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"providers": list})
+}
+
+// collectProviderQuery gathers T3 provider IDs from providers/provider and legacy harnesses/harness params.
+func collectProviderQuery(q url.Values) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(vals []string) {
+		for _, raw := range vals {
+			for _, part := range strings.Split(raw, ",") {
+				v := strings.TrimSpace(part)
+				if v == "" || seen[v] {
+					continue
+				}
+				seen[v] = true
+				out = append(out, v)
+			}
+		}
+	}
+	add(q["providers"])
+	add(q["provider"])
+	add(q["harnesses"])
+	add(q["harness"])
+	return out
 }
 
 // Excluded handles GET/PUT /api/routing/excluded.

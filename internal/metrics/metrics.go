@@ -676,7 +676,14 @@ func (m *Metrics) scrapeOpenRouter(s *store.Store, staleThreshold time.Duration)
 
 	labels := prometheus.Labels{"provider": method, "quota_type": "credits", "account_id": defaultAccountID}
 	if snap.Limit != nil && *snap.Limit > 0 {
-		m.quotaUtilization.With(labels).Set(snap.Usage / *snap.Limit * 100)
+		used := snap.Usage
+		if snap.LimitRemaining != nil {
+			used = *snap.Limit - *snap.LimitRemaining
+			if used < 0 {
+				used = 0
+			}
+		}
+		m.quotaUtilization.With(labels).Set(used / *snap.Limit * 100)
 	}
 
 	if snap.LimitRemaining != nil {

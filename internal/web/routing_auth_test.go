@@ -48,7 +48,7 @@ func TestRoutingLoopbackCSRFAndAuthBypass(t *testing.T) {
 	}
 
 	// 2. Direct loopback POST /api/route/feedback without X-Requested-With or session cookie succeeds
-	reqPost := httptest.NewRequest(http.MethodPost, "/api/route/feedback", strings.NewReader(`{"pool":"nvidia-free","outcome":"ok"}`))
+	reqPost := httptest.NewRequest(http.MethodPost, "/api/route/feedback", strings.NewReader(`{"pool":"openrouter","outcome":"ok"}`))
 	reqPost.RemoteAddr = "127.0.0.1:51235"
 	rrPost := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(rrPost, reqPost)
@@ -57,7 +57,7 @@ func TestRoutingLoopbackCSRFAndAuthBypass(t *testing.T) {
 	}
 
 	// 3. Non-loopback POST /api/route/feedback without X-Requested-With is blocked (403)
-	reqExt := httptest.NewRequest(http.MethodPost, "/api/route/feedback", strings.NewReader(`{"pool":"nvidia-free","outcome":"ok"}`))
+	reqExt := httptest.NewRequest(http.MethodPost, "/api/route/feedback", strings.NewReader(`{"pool":"openrouter","outcome":"ok"}`))
 	reqExt.RemoteAddr = "203.0.113.10:51235"
 	rrExt := httptest.NewRecorder()
 	srv.httpServer.Handler.ServeHTTP(rrExt, reqExt)

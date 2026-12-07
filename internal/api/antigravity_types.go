@@ -339,6 +339,32 @@ type AntigravityQuotaSummaryResponse struct {
 	} `json:"response"`
 }
 
+// AntigravityCLIUsageBucket is a single bucket from `agy usage --json`.
+type AntigravityCLIUsageBucket struct {
+	ID                string  `json:"id"`
+	Name              string  `json:"name"`
+	Window            string  `json:"window"`
+	RemainingFraction float64 `json:"remaining_fraction"`
+	ResetTime         string  `json:"reset_time"`
+}
+
+// AntigravityCLIUsageGroup is a model group from `agy usage --json`.
+type AntigravityCLIUsageGroup struct {
+	Name    string                      `json:"name"`
+	Buckets []AntigravityCLIUsageBucket `json:"buckets"`
+}
+
+// AntigravityCLIUsageResponse is the `agy usage --json` payload.
+type AntigravityCLIUsageResponse struct {
+	Status  string `json:"status"`
+	Command *struct {
+		Name string `json:"name"`
+		Data *struct {
+			Groups []AntigravityCLIUsageGroup `json:"groups"`
+		} `json:"data"`
+	} `json:"command"`
+}
+
 // agyBucketMeta provides stable display ordering and colors for known buckets.
 // Unknown bucket IDs still render via parser fallbacks.
 //
@@ -385,6 +411,32 @@ func agyBucketLabel(groupDisplay, bucketID, bucketDisplay string) string {
 	return strings.TrimSpace(short + " " + bucketDisplay)
 }
 
+func normalizeAgyBucket(groupDisplay, bucketID, bucketDisplay string, remainingFrac float64, resetTime string, now time.Time) AntigravityModelQuota {
+	frac := remainingFrac
+	if frac < 0 {
+		frac = 0
+	}
+	if frac > 1 {
+		frac = 1
+	}
+	row := AntigravityModelQuota{
+		ModelID:           bucketID,
+		Label:             agyBucketLabel(groupDisplay, bucketID, bucketDisplay),
+		RemainingFraction: frac,
+		RemainingPercent:  frac * 100,
+		IsExhausted:       frac <= 0,
+	}
+	if resetTime != "" {
+		if t, err := time.Parse(time.RFC3339, resetTime); err == nil && t.Unix() > 0 {
+			row.ResetTime = &t
+			if d := t.Sub(now); d > 0 {
+				row.TimeUntilReset = d
+			}
+		}
+	}
+	return row
+}
+
 // ParseAgyQuotaSummary converts a RetrieveUserQuotaSummary payload into
 // normalized model-quota rows (one row per bucket), reusing the existing
 // storage/tracking pipeline which is generic over model_id + fraction + reset.
@@ -401,33 +453,35 @@ func ParseAgyQuotaSummary(data []byte) ([]AntigravityModelQuota, error) {
 	var rows []AntigravityModelQuota
 	for _, g := range resp.Response.Groups {
 		for _, b := range g.Buckets {
-			frac := b.RemainingFraction
-			if frac < 0 {
-				frac = 0
-			}
-			if frac > 1 {
-				frac = 1
-			}
-			row := AntigravityModelQuota{
-				ModelID:           b.BucketID,
-				Label:             agyBucketLabel(g.DisplayName, b.BucketID, b.DisplayName),
-				RemainingFraction: frac,
-				RemainingPercent:  frac * 100,
-				IsExhausted:       frac <= 0,
-			}
-			if b.ResetTime != "" {
-				if t, err := time.Parse(time.RFC3339, b.ResetTime); err == nil {
-					row.ResetTime = &t
-					if d := t.Sub(now); d > 0 {
-						row.TimeUntilReset = d
-					}
-				}
-			}
-			rows = append(rows, row)
+			rows = append(rows, normalizeAgyBucket(g.DisplayName, b.BucketID, b.DisplayName, b.RemainingFraction, b.ResetTime, now))
 		}
 	}
 	if len(rows) == 0 {
 		return nil, fmt.Errorf("agy quota summary: no buckets found")
+	}
+	return rows, nil
+}
+
+// ParseAgyUsageJSON converts an `agy usage --json` payload into normalized
+// model-quota rows (one row per bucket).
+func ParseAgyUsageJSON(data []byte) ([]AntigravityModelQuota, error) {
+	var resp AntigravityCLIUsageResponse
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil, err
+	}
+	if resp.Command == nil || resp.Command.Data == nil {
+		return nil, fmt.Errorf("agy usage json: missing command data")
+	}
+
+	now := time.Now()
+	var rows []AntigravityModelQuota
+	for _, g := range resp.Command.Data.Groups {
+		for _, b := range g.Buckets {
+			rows = append(rows, normalizeAgyBucket(g.Name, b.ID, b.Name, b.RemainingFraction, b.ResetTime, now))
+		}
+	}
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("agy usage json: no buckets found")
 	}
 	return rows, nil
 }

@@ -3,14 +3,14 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Model Routing & Economy - onWatch</title>
+    <title>Provider Economy &amp; Catalog - onWatch</title>
     <link rel="icon" type="image/svg+xml" href="{{.BasePath}}/static/favicon.svg">
     <meta name="base-path" content="{{.BasePath}}">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Ubuntu:wght@400;500;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="{{.BasePath}}/static/style.css">
-    <link rel="stylesheet" href="{{.BasePath}}/routing/assets/routing.css">
+    <link rel="stylesheet" href="{{.BasePath}}/routing/assets/routing.css?v={{.AssetVersion}}">
     <script src="{{.BasePath}}/static/theme-init.js"></script>
 </head>
 <body>
@@ -23,7 +23,7 @@
                 </svg>
             </a>
             <div>
-                <h1 class="routing-title">Model Routing & Economy <span class="beta-tag">Router</span></h1>
+                <h1 class="routing-title">Provider Economy &amp; Catalog</h1>
                 <p class="routing-subtitle">Combined provider economy, waterfall preference order, and 3-tier model catalog</p>
             </div>
         </div>
@@ -86,12 +86,12 @@
             <div class="routing-card-header">
                 <div>
                     <h2 class="routing-card-title">Live 3-Tier Route Selection</h2>
-                    <p class="routing-card-desc">Winning pool, harness, preset/overlay, and candidates returned by <code>GET /api/route</code></p>
+                    <p class="routing-card-desc">Winning pool, T3 provider, preset/overlay, and candidates returned by <code>GET /api/route</code></p>
                 </div>
                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                    <label for="harness-preview-select" class="text-muted">Caller harnesses:</label>
-                    <select id="harness-preview-select" class="routing-select">
-                        <option value="" selected>All harnesses</option>
+                    <label for="provider-preview-select" class="text-muted">Caller T3 provider:</label>
+                    <select id="provider-preview-select" class="routing-select">
+                        <option value="" selected>All providers</option>
                     </select>
                 </div>
             </div>
@@ -102,16 +102,16 @@
             <div class="routing-card-header">
                 <div>
                     <h2 class="routing-card-title">Combined Economy &amp; Provider Preference Order</h2>
-                    <p class="routing-card-desc">Live waterfall ranking across all 11 pools. Black vertical tick on each bar marks elapsed window share + pace slack.</p>
+                    <p class="routing-card-desc">Live waterfall ranking across all configured pools. Black vertical tick on each bar marks elapsed window share + pace slack.</p>
                 </div>
             </div>
             <div class="waterfall-legend">
-                <span class="badge badge-free">#1 Free (healthy)</span>
-                <span class="badge badge-onpace">#2 Subscription On Pace</span>
-                <span class="badge badge-onpace">#3 Allowance On Pace</span>
-                <span class="badge badge-ahead">#4 Subscription Ahead</span>
-                <span class="badge badge-ahead">#5 Allowance Ahead</span>
-                <span class="badge badge-payg">#6 PAYG</span>
+                <span class="badge badge-free">Free (healthy)</span>
+                <span class="badge badge-onpace">Subscription On Pace</span>
+                <span class="badge badge-onpace">Allowance On Pace</span>
+                <span class="badge badge-ahead">Subscription Ahead</span>
+                <span class="badge badge-ahead">Allowance Ahead</span>
+                <span class="badge badge-payg">PAYG</span>
             </div>
             <div class="table-wrap">
                 <table class="routing-table">
@@ -139,7 +139,7 @@
             <div class="routing-card-header">
                 <div>
                     <h2 class="routing-card-title">Pool Cycles, Caps, Pacing &amp; Weights</h2>
-                    <p class="routing-card-desc">Configure subscription cycles, allowance caps (daily/weekly/monthly), PAYG budgets, pace slack, and weights. Categories for integrated providers are managed automatically.</p>
+                    <p class="routing-card-desc">Configure pool state, OpenRouter billing mode (<code>allowance</code> vs <code>payg</code>), dollar caps, reset cycles, pace slack (0-1 headroom above elapsed window), and tie-breaker weights.</p>
                 </div>
             </div>
             <div class="table-wrap">
@@ -149,7 +149,6 @@
                             <th>Pool</th>
                             <th style="text-align:center;">Enabled</th>
                             <th>Category</th>
-                            <th>Routing</th>
                             <th>Cap ($)</th>
                             <th>Cycle</th>
                             <th title="Inner rolling window (hours)">Inner Win</th>
@@ -164,6 +163,7 @@
                 </table>
             </div>
         </div>
+
     </section>
 
     <!-- Tab 3: 3-Tier Model Catalog -->
@@ -172,7 +172,7 @@
             <div class="routing-card-header">
                 <div>
                     <h2 class="routing-card-title">Add or Update Route Model</h2>
-                    <p class="routing-card-desc">Configure per-tier candidates, harness routes, provider models, priority, and token pricing for cost tracking.</p>
+                    <p class="routing-card-desc">Configure per-tier candidates, T3 provider routes, models, priority, and token pricing for cost tracking.</p>
                 </div>
             </div>
             <form id="model-form">
@@ -191,16 +191,8 @@
                         <select id="m-pool" class="routing-select"></select>
                     </div>
                     <div class="routing-field">
-                        <label for="m-harness">Harness</label>
-                        <select id="m-harness" class="routing-select" required>
-                            <option value="pi" selected>pi</option>
-                            <option value="antigravity">antigravity</option>
-                            <option value="cursor">cursor</option>
-                            <option value="grok">grok</option>
-                            <option value="claudeAgent">claudeAgent</option>
-                            <option value="codex">codex</option>
-                            <option value="opencode">opencode</option>
-                        </select>
+                        <label for="m-provider">T3 Provider</label>
+                        <select id="m-provider" class="routing-select" required></select>
                     </div>
                     <div class="routing-field" style="grid-column: span 2;">
                         <label for="m-model">Model ID <button type="button" id="btn-fetch-provider-models" class="routing-btn routing-btn-ghost" style="padding:2px 8px;font-size:11px;margin-left:6px">Fetch Models</button></label>
@@ -219,9 +211,6 @@
                     </div>
                     <div class="routing-field" style="justify-content:flex-end;align-items:flex-start;gap:8px;padding-bottom:4px;">
                         <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;margin:0;font-size:0.82rem;font-weight:500;">
-                            <input type="checkbox" id="m-route-openrouter" style="margin:0;"> Route via OpenRouter
-                        </label>
-                        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;margin:0;font-size:0.82rem;font-weight:500;">
                             <input type="checkbox" id="m-enabled" checked style="margin:0;"> Enabled
                         </label>
                     </div>
@@ -237,7 +226,7 @@
             <div class="routing-card-header">
                 <div>
                     <h2 class="routing-card-title">Configured Routes</h2>
-                    <p class="routing-card-desc">Filter and manage 3-tier routes across harnesses and pools.</p>
+                    <p class="routing-card-desc">Filter and manage 3-tier routes across T3 providers and pools.</p>
                 </div>
                 <div style="display:flex;gap:8px;flex-wrap:wrap;">
                     <select id="filter-tier" class="routing-select">
@@ -257,9 +246,8 @@
                         <tr>
                             <th>Tier</th>
                             <th>Pool</th>
-                            <th>Harness</th>
+                            <th>T3 Provider</th>
                             <th>Model</th>
-                            <th>Routing</th>
                             <th>Prio</th>
                             <th>Description</th>
                             <th>Actions</th>
@@ -277,7 +265,7 @@
             <div class="routing-card-header">
                 <div>
                     <h2 class="routing-card-title">External Probe Credentials &amp; Google AI Studio Tracking</h2>
-                    <p class="routing-card-desc">Configure API credentials for Chutes and optional OpenRouter PAYG key, or a GCP project for Google AI Studio request monitoring.</p>
+                    <p class="routing-card-desc">Configure optional OpenRouter API key for PAYG credit balance probing.</p>
                 </div>
                 <button class="routing-btn routing-btn-primary" id="btn-save-settings">Save Credentials</button>
             </div>
@@ -287,7 +275,7 @@
                     <input id="s-chutes-key" type="password" class="routing-input" placeholder="Leave blank to keep existing key">
                 </div>
                 <div class="routing-field">
-                    <label for="s-or-payg-key">OpenRouter PAYG Key (optional) <span id="s-or-status" class="text-muted"></span></label>
+                    <label for="s-or-payg-key">OpenRouter API Key (optional) <span id="s-or-status" class="text-muted"></span></label>
                     <input id="s-or-payg-key" type="password" class="routing-input" placeholder="Leave blank to track PAYG via feedback">
                 </div>
                 <div class="routing-field">
@@ -324,7 +312,7 @@
                         <tr>
                             <th>Time</th>
                             <th>Pool</th>
-                            <th>Harness / Model</th>
+                            <th>T3 Provider / Model</th>
                             <th>Outcome</th>
                             <th>TTFT / Latency</th>
                             <th>Cost ($)</th>
@@ -339,6 +327,6 @@
 </div>
 
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
-<script src="{{.BasePath}}/routing/assets/routing.js" defer></script>
+<script src="{{.BasePath}}/routing/assets/routing.js?v={{.AssetVersion}}" defer></script>
 </body>
 </html>

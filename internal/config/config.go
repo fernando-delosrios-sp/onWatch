@@ -127,7 +127,7 @@ type Config struct {
 	// Google AI Studio provider configuration
 	GoogleAIStudioAPIKey  string  // GOOGLE_AI_STUDIO_API_KEY or GEMINI_API_KEY
 	GoogleAIStudioBaseURL string  // GOOGLE_AI_STUDIO_BASE_URL (default https://generativelanguage.googleapis.com)
-	GoogleAIStudioProject string  // GOOGLE_CLOUD_PROJECT (optional GCP Cloud Monitoring project)
+	GoogleAIStudioProject string  // GOOGLE_CLOUD_PROJECT (GCP project ID for Cloud Monitoring)
 	GoogleAIStudioCapUSD  float64 // GOOGLE_AI_STUDIO_CAP_USD (default 15.0)
 
 	// Gemini provider configuration (auto-detected from ~/.gemini/oauth_creds.json or env vars)

@@ -105,6 +105,75 @@ func (c *OpenRouterClient) FetchCredits(ctx context.Context) (*OpenRouterAccount
 	return &OpenRouterAccountCredits{TotalCredits: credits, TotalUsage: usage}, nil
 }
 
+// FetchModels returns the full OpenRouter model catalog from /api/v1/models.
+func (c *OpenRouterClient) FetchModels(ctx context.Context) ([]ProviderModel, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, c.baseURL+"/api/v1/models", nil)
+	if err != nil {
+		return nil, fmt.Errorf("openrouter: creating models request: %w", err)
+	}
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	req.Header.Set("User-Agent", "onwatch/1.0")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("%w: %v", ErrOpenRouterNetworkError, err)
+	}
+	defer resp.Body.Close()
+
+	switch {
+	case resp.StatusCode == http.StatusOK:
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		return nil, ErrOpenRouterUnauthorized
+	case resp.StatusCode == http.StatusTooManyRequests:
+		return nil, ErrOpenRouterRateLimited
+	case resp.StatusCode >= 500:
+		return nil, fmt.Errorf("%w: status %d", ErrOpenRouterServerError, resp.StatusCode)
+	default:
+		return nil, fmt.Errorf("openrouter: unexpected models status %d", resp.StatusCode)
+	}
+
+	var payload struct {
+		Data []struct {
+			ID            string `json:"id"`
+			Name          string `json:"name"`
+			Description   string `json:"description"`
+			ContextLength int    `json:"context_length"`
+			Pricing       *struct {
+				Prompt     string `json:"prompt"`
+				Completion string `json:"completion"`
+			} `json:"pricing"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&payload); err != nil {
+		return nil, ErrOpenRouterInvalidResponse
+	}
+	out := make([]ProviderModel, 0, len(payload.Data))
+	for _, m := range payload.Data {
+		if m.ID == "" {
+			continue
+		}
+		isFree := m.Pricing != nil && m.Pricing.Prompt == "0" && m.Pricing.Completion == "0"
+		out = append(out, ProviderModel{
+			ID:            m.ID,
+			Name:          m.Name,
+			Provider:      "openrouter",
+			Description:   m.Description,
+			ContextWindow: m.ContextLength,
+			Free:          isFree,
+		})
+	}
+	return out, nil
+}
+
 // WithOpenRouterTimeout sets a custom timeout (for testing).
 func WithOpenRouterTimeout(timeout time.Duration) OpenRouterOption {
 	return func(c *OpenRouterClient) {

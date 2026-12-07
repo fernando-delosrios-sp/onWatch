@@ -70,3 +70,60 @@ func TestGoogleAIStudioClient_FetchUsageAndModels(t *testing.T) {
 		t.Fatalf("unexpected models: %+v", models)
 	}
 }
+
+func TestGoogleAIStudioClient_FetchUsageRequiresMonitoringToken(t *testing.T) {
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-2.5-flash","displayName":"Flash"}]}`))
+	}))
+	defer apiSrv.Close()
+
+	client := NewGoogleAIStudioClient(
+		"AIzaTestKey",
+		"my-gcp-project",
+		30.0,
+		nil,
+		WithGoogleAIStudioBaseURL(apiSrv.URL),
+	)
+	// Force empty token path even if ambient gcloud/ADC creds exist.
+	client.accessToken = ""
+	emptyBin := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("PATH", emptyBin)
+	t.Setenv("GOOGLE_ACCESS_TOKEN", "")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	t.Setenv("CLOUDSDK_CONFIG", t.TempDir())
+
+	_, err := client.FetchUsage(context.Background())
+	if err == nil {
+		t.Fatal("expected error when GCP token is unavailable")
+	}
+}
+
+func TestGoogleAIStudioClient_FetchUsagePropagatesMonitoringErrors(t *testing.T) {
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-2.5-flash","displayName":"Flash"}]}`))
+	}))
+	defer apiSrv.Close()
+
+	monSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+	}))
+	defer monSrv.Close()
+
+	client := NewGoogleAIStudioClient(
+		"AIzaTestKey",
+		"my-gcp-project",
+		30.0,
+		nil,
+		WithGoogleAIStudioBaseURL(apiSrv.URL),
+		WithGoogleAIStudioMonitoringURL(monSrv.URL),
+		WithGoogleAIStudioAccessToken("bad-token"),
+	)
+	_, err := client.FetchUsage(context.Background())
+	if err == nil {
+		t.Fatal("expected monitoring auth failure to surface")
+	}
+}

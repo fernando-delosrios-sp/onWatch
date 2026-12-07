@@ -10,7 +10,8 @@ import (
 
 // Store manages all routing_* SQLite persistence on top of the shared *sql.DB.
 type Store struct {
-	db *sql.DB
+	db             *sql.DB
+	t3SettingsPath string
 }
 
 // NewStore creates a routing Store, runs idempotent table creation, and seeds defaults if empty.
@@ -18,7 +19,10 @@ func NewStore(db *sql.DB) (*Store, error) {
 	if db == nil {
 		return nil, fmt.Errorf("routing store: nil db")
 	}
-	s := &Store{db: db}
+	s := &Store{
+		db:             db,
+		t3SettingsPath: DefaultT3SettingsPath(),
+	}
 	if err := s.migrate(); err != nil {
 		return nil, err
 	}
@@ -26,6 +30,13 @@ func NewStore(db *sql.DB) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// SetT3SettingsPath overrides the local T3 settings.json path (used in tests).
+func (s *Store) SetT3SettingsPath(path string) {
+	if s != nil {
+		s.t3SettingsPath = path
+	}
 }
 
 func (s *Store) migrate() error {
@@ -135,79 +146,102 @@ func (s *Store) migrate() error {
 			value TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		);
+
 	`
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("routing migrate: %w", err)
 	}
 
-	// Migrate nvidia-free models from @preset/code-nvidia overlay to exact openrouter models
-	_, _ = s.db.Exec(`UPDATE routing_models SET overlay = '', provider = 'openrouter' WHERE pool_id = 'nvidia-free' AND overlay = '@preset/code-nvidia'`)
-	_, _ = s.db.Exec(`UPDATE routing_pools SET notes = '$0 free pool via OpenRouter (health-gated)' WHERE id = 'nvidia-free' AND notes LIKE '%@preset/code-nvidia%'`)
-
 	// Ensure new columns exist on routing_pools
 	_, _ = s.db.Exec(`ALTER TABLE routing_pools ADD COLUMN reset_cycle TEXT NOT NULL DEFAULT 'monthly'`)
 	_, _ = s.db.Exec(`ALTER TABLE routing_pools ADD COLUMN inner_window_hours INTEGER NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE routing_pools ADD COLUMN routing_provider TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE routing_pools ADD COLUMN input_cost_per_1m REAL NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE routing_pools ADD COLUMN output_cost_per_1m REAL NOT NULL DEFAULT 0`)
-
-	// Strip legacy preset overlays from models
-	_, _ = s.db.Exec(`UPDATE routing_models SET overlay = '' WHERE overlay LIKE '@preset/%'`)
 
 	// Migrate categories: monthly_cooldown -> subscription, monthly_no_cooldown -> allowance
 	_, _ = s.db.Exec(`UPDATE routing_pools SET category = 'subscription' WHERE category = 'monthly_cooldown'`)
 	_, _ = s.db.Exec(`UPDATE routing_pools SET category = 'allowance' WHERE category = 'monthly_no_cooldown'`)
-	_, _ = s.db.Exec(`UPDATE routing_pools SET reset_cycle = 'weekly', inner_window_hours = 5 WHERE id IN ('antigravity-3p', 'antigravity-gemini', 'claude', 'codex')`)
+	_, _ = s.db.Exec(`UPDATE routing_pools SET reset_cycle = 'weekly', inner_window_hours = 5 WHERE id IN ('antigravity-3p', 'antigravity-gemini')`)
 	_, _ = s.db.Exec(`UPDATE routing_pools SET reset_cycle = 'weekly', window_hours = 168 WHERE id = 'xai'`)
-	_, _ = s.db.Exec(`UPDATE routing_pools SET reset_cycle = 'monthly' WHERE id IN ('cursor', 'google-ai-studio', 'chutes', 'openrouter-payg')`)
-	_, _ = s.db.Exec(`UPDATE routing_pools SET display_name = 'Chutes' WHERE id = 'chutes'`)
-	_, _ = s.db.Exec(`UPDATE routing_pools SET display_name = 'OpenRouter' WHERE id = 'openrouter-payg'`)
+	_, _ = s.db.Exec(`UPDATE routing_pools SET reset_cycle = 'monthly' WHERE id IN ('openrouter-payg', 'openrouter')`)
 
-	// Ensure OpenRouter-routed pools and default integration costs
-	_, _ = s.db.Exec(`UPDATE routing_pools SET routing_provider = 'openrouter' WHERE id IN ('nvidia-free', 'google-ai-studio', 'chutes', 'openrouter-payg', 'xai') AND (routing_provider = '' OR routing_provider IS NULL)`)
-	_, _ = s.db.Exec(`UPDATE routing_pools SET input_cost_per_1m = 0.30, output_cost_per_1m = 2.50 WHERE id = 'google-ai-studio' AND input_cost_per_1m = 0 AND output_cost_per_1m = 0`)
-	_, _ = s.db.Exec(`UPDATE routing_pools SET input_cost_per_1m = 0.20, output_cost_per_1m = 0.60 WHERE id = 'openrouter-payg' AND input_cost_per_1m = 0 AND output_cost_per_1m = 0`)
-	// Drop legacy seeded $5 PAYG caps so actual credit balance governs unless user sets a cap
-	_, _ = s.db.Exec(`UPDATE routing_pools SET cap_usd = 0 WHERE category = 'payg' AND notes LIKE '%$5%'`)
-	_, _ = s.db.Exec(`UPDATE routing_pools SET notes = 'PAYG balance on t3-code-main' WHERE id = 'openrouter-payg' AND notes LIKE '%$5/mo%'`)
-	_, _ = s.db.Exec(`UPDATE routing_pools SET notes = 'Chutes PAYG balance with prompt caching' WHERE id = 'chutes' AND notes LIKE '%$5%'`)
+	// Rename openrouter-payg -> openrouter.
+	// Child FKs (health/models) block UPDATE of the primary key while foreign_keys=ON,
+	// so briefly disable them for the rewrite.
+	var oldORCount, newORCount int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM routing_pools WHERE id = 'openrouter-payg'`).Scan(&oldORCount)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM routing_pools WHERE id = 'openrouter'`).Scan(&newORCount)
+	if oldORCount > 0 {
+		_, _ = s.db.Exec(`PRAGMA foreign_keys=OFF`)
+		if newORCount == 0 {
+			_, _ = s.db.Exec(`UPDATE routing_pools SET id = 'openrouter', display_name = 'OpenRouter' WHERE id = 'openrouter-payg'`)
+			_, _ = s.db.Exec(`UPDATE routing_pool_health SET pool_id = 'openrouter' WHERE pool_id = 'openrouter-payg'`)
+			_, _ = s.db.Exec(`UPDATE routing_models SET pool_id = 'openrouter' WHERE pool_id = 'openrouter-payg'`)
+		} else {
+			_, _ = s.db.Exec(`UPDATE OR IGNORE routing_models SET pool_id = 'openrouter' WHERE pool_id = 'openrouter-payg'`)
+			_, _ = s.db.Exec(`DELETE FROM routing_models WHERE pool_id = 'openrouter-payg'`)
+			_, _ = s.db.Exec(`DELETE FROM routing_pool_health WHERE pool_id = 'openrouter-payg'`)
+			_, _ = s.db.Exec(`DELETE FROM routing_pools WHERE id = 'openrouter-payg'`)
+		}
+		_, _ = s.db.Exec(`UPDATE routing_feedback SET pool_id = 'openrouter' WHERE pool_id = 'openrouter-payg'`)
+		_, _ = s.db.Exec(`UPDATE routing_probe_snapshots SET pool_id = 'openrouter' WHERE pool_id = 'openrouter-payg'`)
+		_, _ = s.db.Exec(`PRAGMA foreign_keys=ON`)
+		// Legacy pool was seeded as payg; switch to allowance once during rename.
+		_, _ = s.db.Exec(`UPDATE routing_pools SET category = 'allowance', notes = 'OpenRouter allowance (@preset/*)' WHERE id = 'openrouter'`)
+	}
+	_, _ = s.db.Exec(`UPDATE routing_pools SET display_name = 'OpenRouter' WHERE id = 'openrouter'`)
+	_, _ = s.db.Exec(`UPDATE routing_pools SET category = 'allowance', notes = 'OpenRouter allowance (@preset/*)' WHERE id = 'openrouter' AND category = 'payg' AND notes LIKE '%PAYG%'`)
 
-	// Migrate antigravity pools: antigravity-argon (Argon) and antigravity-gemini (Hydrogen + Flash)
-	var poolCount int
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM routing_pools`).Scan(&poolCount)
-	if poolCount > 0 {
-		_, _ = s.db.Exec(`
-			INSERT INTO routing_pools (
-				id, display_name, category, enabled, cap_usd, reserve_usd, spent_usd,
-				reset_day, reset_cycle, inner_window_hours, window_hours, pace_slack, weight, probe_source, notes, updated_at
-			) VALUES (
-				'antigravity-argon', 'Antigravity Argon', 'subscription', 1, 0, 0, 0,
-				0, 'weekly', 0, 168, 0.10, 98, 'antigravity_argon', 'Antigravity Gemini 4 Argon weekly window', datetime('now')
-			) ON CONFLICT(id) DO UPDATE SET
-				display_name = excluded.display_name,
-				reset_cycle = excluded.reset_cycle,
-				window_hours = excluded.window_hours,
-				probe_source = excluded.probe_source
-		`)
-		_, _ = s.db.Exec(`
-			INSERT OR IGNORE INTO routing_pool_health (
-				pool_id, consecutive_errors, avg_ttft_ms, error_rate, health_score, last_reason, updated_at
-			) VALUES ('antigravity-argon', 0, 0, 0, 100, '', datetime('now'))
-		`)
-		_, _ = s.db.Exec(`UPDATE routing_pools SET notes = 'Antigravity Gemini (Hydrogen & Flash) 5h & 7d windows' WHERE id = 'antigravity-gemini'`)
-		_, _ = s.db.Exec(`UPDATE routing_models SET pool_id = 'antigravity-argon' WHERE pool_id = 'antigravity-gemini' AND model_id = 'gemini-4-argon'`)
-		_, _ = s.db.Exec(`UPDATE routing_models SET pool_id = 'antigravity-gemini' WHERE pool_id = 'antigravity-flash'`)
-		_, _ = s.db.Exec(`DELETE FROM routing_pools WHERE id = 'antigravity-flash'`)
-		_, _ = s.db.Exec(`DELETE FROM routing_pool_health WHERE pool_id = 'antigravity-flash'`)
+	// Remove deprecated/unwanted pools: keep only antigravity-gemini, antigravity-3p, xai, openrouter
+	_, _ = s.db.Exec(`DELETE FROM routing_models WHERE pool_id IN ('antigravity-argon', 'antigravity-flash', 'claude', 'codex', 'cursor', 'nvidia-free', 'google-ai-studio', 'chutes')`)
+	_, _ = s.db.Exec(`DELETE FROM routing_pool_health WHERE pool_id IN ('antigravity-argon', 'antigravity-flash', 'claude', 'codex', 'cursor', 'nvidia-free', 'google-ai-studio', 'chutes')`)
+	_, _ = s.db.Exec(`DELETE FROM routing_pools WHERE id IN ('antigravity-argon', 'antigravity-flash', 'claude', 'codex', 'cursor', 'nvidia-free', 'google-ai-studio', 'chutes')`)
+
+	// Ensure openrouter pool only uses @preset/* models (excluding @preset/xai-frontier and @preset/auto)
+	_, _ = s.db.Exec(`DELETE FROM routing_models WHERE pool_id = 'openrouter' AND (model_id NOT LIKE '@preset/%' OR model_id IN ('@preset/xai-frontier', '@preset/auto'))`)
+	// Apply latest 3-tier catalog adjustments
+	_, _ = s.db.Exec(`DELETE FROM routing_models WHERE tier = 'frontier' AND pool_id = 'antigravity-3p' AND model_id = 'claude-sonnet-5-5'`)
+	_, _ = s.db.Exec(`DELETE FROM routing_models WHERE tier = 'lightweight' AND pool_id = 'xai' AND model_id = 'grok-4.7-build-fast'`)
+	var agGemCount int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM routing_pools WHERE id = 'antigravity-gemini'`).Scan(&agGemCount)
+	if agGemCount > 0 {
+		for _, m := range []struct {
+			id   string
+			desc string
+			prio int
+		}{
+			{"gemini-4-carbon", "Native Antigravity Gemini 4 Carbon", 100},
+			{"gemini-4-neon", "Native Antigravity Gemini 4 Neon", 95},
+			{"gemini-4-argon", "Native Antigravity Gemini 4 Argon", 90},
+		} {
+			_, _ = s.db.Exec(`
+				INSERT OR IGNORE INTO routing_models (
+					tier, pool_id, harness, provider, overlay, model_id, billing,
+					description, priority, override_pi_preference, input_cost_per_1m, output_cost_per_1m, enabled
+				) VALUES ('frontier', 'antigravity-gemini', 'antigravity', 'antigravity', '', ?, 'byok', ?, ?, 0, 0, 0, 1)
+			`, m.id, m.desc, m.prio)
+		}
+	}
+	var orPoolExists, orPresetCount int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM routing_pools WHERE id = 'openrouter'`).Scan(&orPoolExists)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM routing_models WHERE pool_id = 'openrouter'`).Scan(&orPresetCount)
+	if orPoolExists > 0 && orPresetCount == 0 {
+		for _, m := range defaultOpenRouterPresetModels() {
+			_, _ = s.db.Exec(`
+				INSERT OR IGNORE INTO routing_models (
+					tier, pool_id, harness, provider, overlay, model_id, billing,
+					description, priority, override_pi_preference, input_cost_per_1m, output_cost_per_1m, enabled
+				) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, 0, ?, ?, 1)
+			`, string(m.Tier), m.PoolID, m.Harness, m.Provider, m.ModelID, m.Billing, m.Description, m.Priority, m.InputCostPer1M, m.OutputCostPer1M)
+		}
 	}
 
-	// Clean up invalid pi harness routes on non-OpenRouter pools (antigravity, claude, codex), enforce openrouter provider on pi, and prune deprecated/expensive models
-	_, _ = s.db.Exec(`DELETE FROM routing_models WHERE harness = 'pi' AND (pool_id LIKE 'antigravity-%' OR pool_id IN ('claude', 'codex'))`)
-	_, _ = s.db.Exec(`UPDATE routing_models SET provider = 'openrouter' WHERE harness = 'pi'`)
-	_, _ = s.db.Exec(`UPDATE routing_pools SET routing_provider = 'openrouter' WHERE id = 'xai'`)
+	_, _ = s.db.Exec(`UPDATE routing_pools SET input_cost_per_1m = 0.20, output_cost_per_1m = 0.60 WHERE id = 'openrouter' AND input_cost_per_1m = 0 AND output_cost_per_1m = 0`)
+	// Drop legacy seeded $5 PAYG caps so actual credit balance governs unless user sets a cap
+	_, _ = s.db.Exec(`UPDATE routing_pools SET cap_usd = 0 WHERE category = 'payg' AND notes LIKE '%$5%'`)
+	_, _ = s.db.Exec(`UPDATE routing_pools SET notes = 'Antigravity Gemini (Hydrogen & Flash) 5h & 7d windows' WHERE id = 'antigravity-gemini'`)
+
 	_, _ = s.db.Exec(`DELETE FROM routing_models WHERE tier = 'frontier' AND pool_id = 'xai' AND model_id LIKE '%grok-4.6%'`)
-	_, _ = s.db.Exec(`DELETE FROM routing_models WHERE tier = 'frontier' AND pool_id = 'openrouter-payg' AND model_id LIKE '%sol-pro%'`)
-	_, _ = s.db.Exec(`DELETE FROM routing_models WHERE tier = 'workhorse' AND pool_id = 'nvidia-free'`)
 
 	return nil
 }
@@ -278,8 +312,8 @@ func upsertPoolTx(tx *sql.Tx, p Pool) error {
 		INSERT INTO routing_pools (
 			id, display_name, category, enabled, cap_usd, reserve_usd, spent_usd,
 			reset_day, reset_cycle, inner_window_hours, expires_at, window_hours, pace_slack, weight, probe_source,
-			cycle_start, routing_provider, input_cost_per_1m, output_cost_per_1m, notes, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			cycle_start, input_cost_per_1m, output_cost_per_1m, notes, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			display_name = excluded.display_name,
 			category = excluded.category,
@@ -296,7 +330,6 @@ func upsertPoolTx(tx *sql.Tx, p Pool) error {
 			weight = excluded.weight,
 			probe_source = excluded.probe_source,
 			cycle_start = excluded.cycle_start,
-			routing_provider = excluded.routing_provider,
 			input_cost_per_1m = excluded.input_cost_per_1m,
 			output_cost_per_1m = excluded.output_cost_per_1m,
 			notes = excluded.notes,
@@ -306,7 +339,7 @@ func upsertPoolTx(tx *sql.Tx, p Pool) error {
 		p.CapUSD, p.ReserveUSD, p.SpentUSD, p.ResetDay,
 		p.ResetCycle, p.InnerWindowHours,
 		expiresAt, p.WindowHours, p.PaceSlack, p.Weight, p.ProbeSource,
-		cycleStart, p.RoutingProvider, p.InputCostPer1M, p.OutputCostPer1M,
+		cycleStart, p.InputCostPer1M, p.OutputCostPer1M,
 		p.Notes, p.UpdatedAt.UTC().Format(time.RFC3339Nano),
 	)
 	return err
@@ -321,10 +354,28 @@ func ensureHealthTx(tx *sql.Tx, poolID string, now time.Time) error {
 	return err
 }
 
+func inferModelProvider(poolID, probeSource string) string {
+	switch {
+	case strings.HasPrefix(poolID, "antigravity"):
+		return "antigravity"
+	case strings.HasPrefix(poolID, "xai"):
+		return "xai"
+	case poolID == "openrouter":
+		return "openrouter"
+	case poolID == "nvidia-free":
+		return "nvidia"
+	case probeSource != "":
+		parts := strings.Split(probeSource, "_")
+		return parts[0]
+	default:
+		return poolID
+	}
+}
+
 func insertModelTx(tx *sql.Tx, m RouteModel) error {
-	var cat, routingProvider, probeSource string
+	var cat, probeSource string
 	var poolInCost, poolOutCost float64
-	_ = tx.QueryRow(`SELECT category, COALESCE(routing_provider, ''), COALESCE(input_cost_per_1m, 0), COALESCE(output_cost_per_1m, 0), COALESCE(probe_source, '') FROM routing_pools WHERE id = ?`, m.PoolID).Scan(&cat, &routingProvider, &poolInCost, &poolOutCost, &probeSource)
+	_ = tx.QueryRow(`SELECT category, COALESCE(input_cost_per_1m, 0), COALESCE(output_cost_per_1m, 0), COALESCE(probe_source, '') FROM routing_pools WHERE id = ?`, m.PoolID).Scan(&cat, &poolInCost, &poolOutCost, &probeSource)
 
 	if m.Billing == "" {
 		switch NormalizeCategory(PoolCategory(cat)) {
@@ -340,24 +391,8 @@ func insertModelTx(tx *sql.Tx, m RouteModel) error {
 		m.InputCostPer1M = poolInCost
 		m.OutputCostPer1M = poolOutCost
 	}
-	if routingProvider == "openrouter" {
-		m.ModelID = GenerateOpenRouterModel(m.Provider, m.ModelID)
-		if m.Provider == "" {
-			m.Provider = "openrouter"
-		}
-	} else if m.Provider == "" {
-		if strings.HasPrefix(m.PoolID, "antigravity") {
-			m.Provider = "antigravity"
-		} else if strings.HasPrefix(m.PoolID, "cursor") {
-			m.Provider = "cursor"
-		} else if strings.HasPrefix(m.PoolID, "xai") {
-			m.Provider = "xai"
-		} else if probeSource != "" {
-			parts := strings.Split(probeSource, "_")
-			m.Provider = parts[0]
-		} else {
-			m.Provider = m.PoolID
-		}
+	if m.Provider == "" {
+		m.Provider = inferModelProvider(m.PoolID, probeSource)
 	}
 	if strings.HasPrefix(m.Overlay, "@preset/") {
 		m.Overlay = ""
@@ -400,7 +435,7 @@ func (s *Store) ListPools() ([]Pool, error) {
 		SELECT id, display_name, category, enabled, cap_usd, reserve_usd, spent_usd,
 		       reset_day, COALESCE(reset_cycle, 'monthly'), COALESCE(inner_window_hours, 0),
 		       expires_at, window_hours, pace_slack, weight, probe_source,
-		       cycle_start, COALESCE(routing_provider, ''), COALESCE(input_cost_per_1m, 0), COALESCE(output_cost_per_1m, 0),
+		       cycle_start, COALESCE(input_cost_per_1m, 0), COALESCE(output_cost_per_1m, 0),
 		       notes, updated_at
 		FROM routing_pools
 		ORDER BY id ASC
@@ -413,7 +448,7 @@ func (s *Store) ListPools() ([]Pool, error) {
 	var out []Pool
 	for rows.Next() {
 		var p Pool
-		var cat, resetCycle, updatedAt, routingProvider string
+		var cat, resetCycle, updatedAt string
 		var enabled, innerWH int
 		var inCost, outCost float64
 		var expiresAt, cycleStart sql.NullString
@@ -422,7 +457,7 @@ func (s *Store) ListPools() ([]Pool, error) {
 			&p.CapUSD, &p.ReserveUSD, &p.SpentUSD, &p.ResetDay,
 			&resetCycle, &innerWH,
 			&expiresAt, &p.WindowHours, &p.PaceSlack, &p.Weight, &p.ProbeSource,
-			&cycleStart, &routingProvider, &inCost, &outCost,
+			&cycleStart, &inCost, &outCost,
 			&p.Notes, &updatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan pool: %w", err)
@@ -433,7 +468,6 @@ func (s *Store) ListPools() ([]Pool, error) {
 		p.InnerWindowHours = innerWH
 		p.ExpiresAt = parseNullTime(expiresAt)
 		p.CycleStart = parseNullTime(cycleStart)
-		p.RoutingProvider = routingProvider
 		p.InputCostPer1M = inCost
 		p.OutputCostPer1M = outCost
 		p.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedAt)
@@ -445,7 +479,7 @@ func (s *Store) ListPools() ([]Pool, error) {
 // GetPool returns a single pool by ID.
 func (s *Store) GetPool(id string) (*Pool, error) {
 	var p Pool
-	var cat, resetCycle, updatedAt, routingProvider string
+	var cat, resetCycle, updatedAt string
 	var enabled, innerWH int
 	var inCost, outCost float64
 	var expiresAt, cycleStart sql.NullString
@@ -453,7 +487,7 @@ func (s *Store) GetPool(id string) (*Pool, error) {
 		SELECT id, display_name, category, enabled, cap_usd, reserve_usd, spent_usd,
 		       reset_day, COALESCE(reset_cycle, 'monthly'), COALESCE(inner_window_hours, 0),
 		       expires_at, window_hours, pace_slack, weight, probe_source,
-		       cycle_start, COALESCE(routing_provider, ''), COALESCE(input_cost_per_1m, 0), COALESCE(output_cost_per_1m, 0),
+		       cycle_start, COALESCE(input_cost_per_1m, 0), COALESCE(output_cost_per_1m, 0),
 		       notes, updated_at
 		FROM routing_pools WHERE id = ?
 	`, id).Scan(
@@ -461,7 +495,7 @@ func (s *Store) GetPool(id string) (*Pool, error) {
 		&p.CapUSD, &p.ReserveUSD, &p.SpentUSD, &p.ResetDay,
 		&resetCycle, &innerWH,
 		&expiresAt, &p.WindowHours, &p.PaceSlack, &p.Weight, &p.ProbeSource,
-		&cycleStart, &routingProvider, &inCost, &outCost,
+		&cycleStart, &inCost, &outCost,
 		&p.Notes, &updatedAt,
 	)
 	if err == sql.ErrNoRows {
@@ -476,7 +510,6 @@ func (s *Store) GetPool(id string) (*Pool, error) {
 	p.InnerWindowHours = innerWH
 	p.ExpiresAt = parseNullTime(expiresAt)
 	p.CycleStart = parseNullTime(cycleStart)
-	p.RoutingProvider = routingProvider
 	p.InputCostPer1M = inCost
 	p.OutputCostPer1M = outCost
 	p.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedAt)
@@ -616,9 +649,9 @@ func (s *Store) UpsertModel(m RouteModel) (int64, error) {
 	if strings.TrimSpace(m.PoolID) == "" || strings.TrimSpace(m.Harness) == "" || strings.TrimSpace(m.ModelID) == "" {
 		return 0, fmt.Errorf("pool_id, harness, and model_id are required")
 	}
-	var cat, routingProvider, probeSource string
+	var cat, probeSource string
 	var poolInCost, poolOutCost float64
-	_ = s.db.QueryRow(`SELECT category, COALESCE(routing_provider, ''), COALESCE(input_cost_per_1m, 0), COALESCE(output_cost_per_1m, 0), COALESCE(probe_source, '') FROM routing_pools WHERE id = ?`, m.PoolID).Scan(&cat, &routingProvider, &poolInCost, &poolOutCost, &probeSource)
+	_ = s.db.QueryRow(`SELECT category, COALESCE(input_cost_per_1m, 0), COALESCE(output_cost_per_1m, 0), COALESCE(probe_source, '') FROM routing_pools WHERE id = ?`, m.PoolID).Scan(&cat, &poolInCost, &poolOutCost, &probeSource)
 
 	if m.Billing == "" {
 		switch NormalizeCategory(PoolCategory(cat)) {
@@ -634,24 +667,8 @@ func (s *Store) UpsertModel(m RouteModel) (int64, error) {
 		m.InputCostPer1M = poolInCost
 		m.OutputCostPer1M = poolOutCost
 	}
-	if routingProvider == "openrouter" {
-		m.ModelID = GenerateOpenRouterModel(m.Provider, m.ModelID)
-		if m.Provider == "" {
-			m.Provider = "openrouter"
-		}
-	} else if m.Provider == "" {
-		if strings.HasPrefix(m.PoolID, "antigravity") {
-			m.Provider = "antigravity"
-		} else if strings.HasPrefix(m.PoolID, "cursor") {
-			m.Provider = "cursor"
-		} else if strings.HasPrefix(m.PoolID, "xai") {
-			m.Provider = "xai"
-		} else if probeSource != "" {
-			parts := strings.Split(probeSource, "_")
-			m.Provider = parts[0]
-		} else {
-			m.Provider = m.PoolID
-		}
+	if m.Provider == "" {
+		m.Provider = inferModelProvider(m.PoolID, probeSource)
 	}
 	if strings.HasPrefix(m.Overlay, "@preset/") {
 		m.Overlay = ""
@@ -1013,20 +1030,9 @@ func defaultSeedPools(now, cycleStart time.Time) []Pool {
 	cs := cycleStart
 	return []Pool{
 		{
-			ID: "nvidia-free", DisplayName: "NVIDIA Free", Category: CategoryFree, Enabled: true,
-			PaceSlack: 0.10, Weight: 100, ProbeSource: "feedback_health",
-			RoutingProvider: "openrouter",
-			Notes: "$0 free pool via OpenRouter (health-gated)", UpdatedAt: now,
-		},
-		{
 			ID: "antigravity-3p", DisplayName: "Antigravity Claude+GPT", Category: CategorySubscription, Enabled: true,
 			ResetCycle: "weekly", InnerWindowHours: 5, WindowHours: 168, PaceSlack: 0.10, Weight: 100, ProbeSource: "antigravity_3p",
 			Notes: "Antigravity 3P (Claude Opus/Sonnet 5.5, GPT-OSS) 5h & 7d windows", UpdatedAt: now,
-		},
-		{
-			ID: "antigravity-argon", DisplayName: "Antigravity Argon", Category: CategorySubscription, Enabled: true,
-			ResetCycle: "weekly", InnerWindowHours: 0, WindowHours: 168, PaceSlack: 0.10, Weight: 98, ProbeSource: "antigravity_argon",
-			Notes: "Antigravity Gemini 4 Argon weekly window", UpdatedAt: now,
 		},
 		{
 			ID: "antigravity-gemini", DisplayName: "Antigravity Gemini", Category: CategorySubscription, Enabled: true,
@@ -1036,119 +1042,53 @@ func defaultSeedPools(now, cycleStart time.Time) []Pool {
 		{
 			ID: "xai", DisplayName: "xAI / Grok", Category: CategorySubscription, Enabled: true,
 			ResetCycle: "weekly", InnerWindowHours: 0, WindowHours: 168, PaceSlack: 0.10, Weight: 90, ProbeSource: "grok",
-			RoutingProvider: "openrouter",
-			Notes: "Grok subscription (100% combined Grok Build + OpenRouter BYOK)", UpdatedAt: now,
+			Notes: "Grok subscription", UpdatedAt: now,
 		},
 		{
-			ID: "claude", DisplayName: "Claude Subscription", Category: CategorySubscription, Enabled: true,
-			ResetCycle: "weekly", InnerWindowHours: 5, WindowHours: 168, PaceSlack: 0.10, Weight: 85, ProbeSource: "anthropic",
-			Notes: "Anthropic Claude Pro/Max 5h & 7d windows", UpdatedAt: now,
-		},
-		{
-			ID: "codex", DisplayName: "Codex / ChatGPT", Category: CategorySubscription, Enabled: true,
-			ResetCycle: "weekly", InnerWindowHours: 5, WindowHours: 168, PaceSlack: 0.10, Weight: 85, ProbeSource: "codex",
-			Notes: "OpenAI Codex 5h & 7d windows", UpdatedAt: now,
-		},
-		{
-			ID: "cursor", DisplayName: "Cursor", Category: CategoryAllowance, Enabled: true,
-			CapUSD: 500, ReserveUSD: 0, ResetDay: 1, ResetCycle: "monthly", PaceSlack: 0.10, Weight: 90, ProbeSource: "cursor",
-			CycleStart: &cs, Notes: "Cursor $500/mo cap + reserve, resets day 1", UpdatedAt: now,
-		},
-		{
-			ID: "google-ai-studio", DisplayName: "Google AI Studio", Category: CategoryAllowance, Enabled: true,
-			CapUSD: 15, ReserveUSD: 0, ResetDay: 1, ResetCycle: "monthly", PaceSlack: 0.10, Weight: 85, ProbeSource: "google_ai_studio",
-			RoutingProvider: "openrouter", InputCostPer1M: 0.30, OutputCostPer1M: 2.50,
-			CycleStart: &cs, Notes: "$15/mo credit voucher via Google AI Studio", UpdatedAt: now,
-		},
-		{
-			ID: "chutes", DisplayName: "Chutes", Category: CategoryPAYG, Enabled: true,
-			CapUSD: 0, ReserveUSD: 0, ResetDay: 1, ResetCycle: "monthly", PaceSlack: 0.10, Weight: 100, ProbeSource: "chutes",
-			RoutingProvider: "openrouter", InputCostPer1M: 0.15, OutputCostPer1M: 0.50,
-			CycleStart: &cs, Notes: "Chutes PAYG balance with prompt caching", UpdatedAt: now,
-		},
-		{
-			ID: "openrouter-payg", DisplayName: "OpenRouter", Category: CategoryPAYG, Enabled: true,
+			ID: "openrouter", DisplayName: "OpenRouter", Category: CategoryAllowance, Enabled: true,
 			CapUSD: 0, ReserveUSD: 0, ResetDay: 1, ResetCycle: "monthly", PaceSlack: 0.10, Weight: 80, ProbeSource: "openrouter",
-			RoutingProvider: "openrouter", InputCostPer1M: 0.20, OutputCostPer1M: 0.60,
-			CycleStart: &cs, Notes: "PAYG balance on t3-code-main", UpdatedAt: now,
+			InputCostPer1M: 0.20, OutputCostPer1M: 0.60,
+			CycleStart: &cs, Notes: "OpenRouter allowance (@preset/*)", UpdatedAt: now,
 		},
 	}
 }
 
-func defaultSeedModels() []RouteModel {
+func defaultOpenRouterPresetModels() []RouteModel {
 	return []RouteModel{
+		// Frontier presets
+		{Tier: TierFrontier, PoolID: "openrouter", Harness: "pi", Provider: "openrouter", ModelID: "@preset/google-frontier", Billing: "payg", Description: "OpenRouter preset: google-frontier (Gemini 4 Carbon/Neon/Argon)", Priority: 100, InputCostPer1M: 1.25, OutputCostPer1M: 10.00, Enabled: true},
+		{Tier: TierFrontier, PoolID: "openrouter", Harness: "pi", Provider: "openrouter", ModelID: "@preset/chutes-frontier", Billing: "payg", Description: "OpenRouter preset: chutes-frontier (GLM 5.1)", Priority: 90, InputCostPer1M: 0.50, OutputCostPer1M: 2.00, Enabled: true},
+
+		// Workhorse presets
+		{Tier: TierWorkhorse, PoolID: "openrouter", Harness: "pi", Provider: "openrouter", ModelID: "@preset/google-workhorse", Billing: "payg", Description: "OpenRouter preset: google-workhorse (Gemini 4 Hydrogen / 3.8 Flash)", Priority: 100, InputCostPer1M: 0.30, OutputCostPer1M: 2.50, Enabled: true},
+		{Tier: TierWorkhorse, PoolID: "openrouter", Harness: "pi", Provider: "openrouter", ModelID: "@preset/chutes-workhorse", Billing: "payg", Description: "OpenRouter preset: chutes-workhorse (Kimi K2.6 / DeepSeek V4 Flash)", Priority: 95, InputCostPer1M: 0.25, OutputCostPer1M: 1.00, Enabled: true},
+
+		// Lightweight presets
+		{Tier: TierLightweight, PoolID: "openrouter", Harness: "pi", Provider: "openrouter", ModelID: "@preset/google-lightweight", Billing: "payg", Description: "OpenRouter preset: google-lightweight (Gemini 3.5 Flash Lite)", Priority: 100, InputCostPer1M: 0.15, OutputCostPer1M: 1.25, Enabled: true},
+		{Tier: TierLightweight, PoolID: "openrouter", Harness: "pi", Provider: "openrouter", ModelID: "@preset/chutes-lightweight", Billing: "payg", Description: "OpenRouter preset: chutes-lightweight (Qwen 3.8-27B)", Priority: 95, InputCostPer1M: 0.08, OutputCostPer1M: 0.24, Enabled: true},
+	}
+}
+
+func defaultSeedModels() []RouteModel {
+	models := []RouteModel{
 		// --- Frontier ---
 		{Tier: TierFrontier, PoolID: "antigravity-3p", Harness: "antigravity", Provider: "antigravity", ModelID: "claude-opus-5-5", Billing: "byok", Description: "Native Antigravity Claude Opus 5.5", Priority: 100, Enabled: true},
-		{Tier: TierFrontier, PoolID: "antigravity-3p", Harness: "antigravity", Provider: "antigravity", ModelID: "claude-sonnet-5-5", Billing: "byok", Description: "Native Antigravity Claude Sonnet 5.5", Priority: 90, Enabled: true},
+		{Tier: TierFrontier, PoolID: "antigravity-gemini", Harness: "antigravity", Provider: "antigravity", ModelID: "gemini-4-carbon", Billing: "byok", Description: "Native Antigravity Gemini 4 Carbon", Priority: 100, Enabled: true},
+		{Tier: TierFrontier, PoolID: "antigravity-gemini", Harness: "antigravity", Provider: "antigravity", ModelID: "gemini-4-neon", Billing: "byok", Description: "Native Antigravity Gemini 4 Neon", Priority: 95, Enabled: true},
+		{Tier: TierFrontier, PoolID: "antigravity-gemini", Harness: "antigravity", Provider: "antigravity", ModelID: "gemini-4-argon", Billing: "byok", Description: "Native Antigravity Gemini 4 Argon", Priority: 90, Enabled: true},
 
-		{Tier: TierFrontier, PoolID: "antigravity-argon", Harness: "antigravity", Provider: "antigravity", ModelID: "gemini-4-argon", Billing: "byok", Description: "Native Antigravity Gemini 4 Argon", Priority: 100, Enabled: true},
-
-		{Tier: TierFrontier, PoolID: "xai", Harness: "pi", Provider: "openrouter", ModelID: "x-ai/grok-4.7", Billing: "byok", Description: "Frontier Grok 4.7 reasoning & coding via xAI BYOK", Priority: 100, Enabled: true},
 		{Tier: TierFrontier, PoolID: "xai", Harness: "grok", Provider: "grok", ModelID: "grok-4.7", Billing: "byok", Description: "Native Grok CLI Grok 4.7", Priority: 100, Enabled: true},
-
-		{Tier: TierFrontier, PoolID: "claude", Harness: "claudeAgent", Provider: "claudeAgent", ModelID: "claude-opus-5-5", Billing: "byok", Description: "Native Claude Code Opus 5.5", Priority: 100, Enabled: true},
-		{Tier: TierFrontier, PoolID: "claude", Harness: "claudeAgent", Provider: "claudeAgent", ModelID: "claude-sonnet-5-5", Billing: "byok", Description: "Native Claude Code Sonnet 5.5", Priority: 90, Enabled: true},
-
-		{Tier: TierFrontier, PoolID: "codex", Harness: "codex", Provider: "codex", ModelID: "gpt-5.3-codex", Billing: "byok", Description: "Native Codex CLI 5.3", Priority: 100, Enabled: true},
-
-		{Tier: TierFrontier, PoolID: "cursor", Harness: "cursor", Provider: "cursor", ModelID: "claude-opus-5-5", Billing: "byok", Description: "Cursor Claude Opus 5.5 for complex implementation", Priority: 100, Enabled: true},
-		{Tier: TierFrontier, PoolID: "cursor", Harness: "cursor", Provider: "cursor", ModelID: "gpt-5.6-sol", Billing: "byok", Description: "Cursor GPT-5.6 Sol for deep verification and math/logic", Priority: 95, Enabled: true},
-		{Tier: TierFrontier, PoolID: "cursor", Harness: "cursor", Provider: "cursor", ModelID: "grok-4.7", Billing: "byok", Description: "Cursor Grok 4.7", Priority: 90, Enabled: true},
-		{Tier: TierFrontier, PoolID: "cursor", Harness: "cursor", Provider: "cursor", ModelID: "gemini-4-carbon", Billing: "byok", Description: "Cursor Gemini 4 Carbon for large multi-file context", Priority: 85, Enabled: true},
-
-		{Tier: TierFrontier, PoolID: "google-ai-studio", Harness: "pi", Provider: "openrouter", ModelID: "google/gemini-4-carbon", Billing: "byok", Description: "1M+ context Gemini 4 Carbon via Google AI Studio voucher", Priority: 100, InputCostPer1M: 1.25, OutputCostPer1M: 10.0, Enabled: true},
-
-		{Tier: TierFrontier, PoolID: "chutes", Harness: "pi", Provider: "openrouter", ModelID: "z-ai/glm-5.1", Billing: "byok", Description: "Frontier open-weights GLM-5.1 on Chutes with prompt caching", Priority: 100, InputCostPer1M: 0.50, OutputCostPer1M: 2.00, Enabled: true},
-
-		{Tier: TierFrontier, PoolID: "openrouter-payg", Harness: "pi", Provider: "openrouter", ModelID: "openai/gpt-6.1-terra", Billing: "payg", Description: "GPT-6.1 Terra balanced frontier PAYG", Priority: 100, InputCostPer1M: 2.00, OutputCostPer1M: 8.00, Enabled: true},
 
 		// --- Workhorse ---
 		{Tier: TierWorkhorse, PoolID: "antigravity-gemini", Harness: "antigravity", Provider: "antigravity", ModelID: "gemini-4-hydrogen", Billing: "byok", Description: "Native Antigravity Gemini 4 Hydrogen", Priority: 100, Enabled: true},
 		{Tier: TierWorkhorse, PoolID: "antigravity-3p", Harness: "antigravity", Provider: "antigravity", ModelID: "claude-sonnet-5-5", Billing: "byok", Description: "Native Antigravity Claude Sonnet 5.5", Priority: 100, Enabled: true},
 
-		{Tier: TierWorkhorse, PoolID: "xai", Harness: "pi", Provider: "openrouter", ModelID: "x-ai/grok-build-0.1", Billing: "byok", Description: "Fast agentic coding Grok Build 0.1 via xAI BYOK", Priority: 100, Enabled: true},
-		{Tier: TierWorkhorse, PoolID: "xai", Harness: "pi", Provider: "openrouter", ModelID: "x-ai/grok-4.3", Billing: "byok", Description: "Grok 4.3 1M context window via xAI BYOK", Priority: 90, Enabled: true},
 		{Tier: TierWorkhorse, PoolID: "xai", Harness: "grok", Provider: "grok", ModelID: "grok-4.7-build-fast", Billing: "byok", Description: "Native Grok CLI fast build workhorse", Priority: 100, Enabled: true},
 
-		{Tier: TierWorkhorse, PoolID: "claude", Harness: "claudeAgent", Provider: "claudeAgent", ModelID: "claude-sonnet-5-5", Billing: "byok", Description: "Native Claude Code Sonnet 5.5", Priority: 100, Enabled: true},
-
-		{Tier: TierWorkhorse, PoolID: "codex", Harness: "codex", Provider: "codex", ModelID: "gpt-5.3-codex", Billing: "byok", Description: "Native Codex CLI 5.3", Priority: 100, Enabled: true},
-
-		{Tier: TierWorkhorse, PoolID: "cursor", Harness: "cursor", Provider: "cursor", ModelID: "composer-2.5", Billing: "byok", Description: "Cursor Composer 2.5 fast multi-file edits", Priority: 100, Enabled: true},
-		{Tier: TierWorkhorse, PoolID: "cursor", Harness: "cursor", Provider: "cursor", ModelID: "claude-sonnet-5-5", Billing: "byok", Description: "Cursor Claude Sonnet 5.5", Priority: 95, Enabled: true},
-		{Tier: TierWorkhorse, PoolID: "cursor", Harness: "cursor", Provider: "cursor", ModelID: "gpt-5.5", Billing: "byok", Description: "Cursor GPT-5.5", Priority: 90, Enabled: true},
-
-		{Tier: TierWorkhorse, PoolID: "google-ai-studio", Harness: "pi", Provider: "openrouter", ModelID: "google/gemini-4-hydrogen", Billing: "byok", Description: "Gemini 4 Hydrogen 1M context via Google AI Studio voucher", Priority: 100, InputCostPer1M: 0.30, OutputCostPer1M: 2.50, Enabled: true},
-		{Tier: TierWorkhorse, PoolID: "google-ai-studio", Harness: "pi", Provider: "openrouter", ModelID: "google/gemini-3.8-flash", Billing: "byok", Description: "Gemini 3.8 Flash fast coding via Google AI Studio voucher", Priority: 90, InputCostPer1M: 0.15, OutputCostPer1M: 0.60, Enabled: true},
-
-		{Tier: TierWorkhorse, PoolID: "chutes", Harness: "pi", Provider: "openrouter", ModelID: "moonshotai/kimi-k2.6", Billing: "byok", Description: "Kimi K2.6 strong agentic coding on Chutes", Priority: 100, InputCostPer1M: 0.25, OutputCostPer1M: 1.00, Enabled: true},
-		{Tier: TierWorkhorse, PoolID: "chutes", Harness: "pi", Provider: "openrouter", ModelID: "deepseek/deepseek-v4-flash-0731", Billing: "byok", Description: "DeepSeek V4 Flash fast value coding on Chutes", Priority: 90, InputCostPer1M: 0.14, OutputCostPer1M: 0.42, Enabled: true},
-
-		{Tier: TierWorkhorse, PoolID: "openrouter-payg", Harness: "pi", Provider: "openrouter", ModelID: "deepseek/deepseek-v4.1-flash-1017", Billing: "payg", Description: "DeepSeek V4.1 Flash cheap PAYG workhorse", Priority: 100, InputCostPer1M: 0.20, OutputCostPer1M: 0.60, Enabled: true},
-
 		// --- Lightweight ---
-		{Tier: TierLightweight, PoolID: "nvidia-free", Harness: "pi", Provider: "openrouter", ModelID: "nvidia/nemotron-3.5-lightning:free", Billing: "free", Description: "$0 fast Nemotron Lightning for boilerplate, linting, and subagents", Priority: 100, Enabled: true},
-		{Tier: TierLightweight, PoolID: "nvidia-free", Harness: "pi", Provider: "openrouter", ModelID: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", Billing: "free", Description: "$0 compact reasoning model for quick tasks", Priority: 90, Enabled: true},
-
 		{Tier: TierLightweight, PoolID: "antigravity-gemini", Harness: "antigravity", Provider: "antigravity", ModelID: "gemini-3.8-flash", Billing: "byok", Description: "Native Antigravity Gemini 3.8 Flash", Priority: 100, Enabled: true},
-
-		{Tier: TierLightweight, PoolID: "xai", Harness: "pi", Provider: "openrouter", ModelID: "x-ai/grok-build-0.1", Billing: "byok", Description: "Fast Grok Build 0.1 for lightweight tasks", Priority: 100, Enabled: true},
-		{Tier: TierLightweight, PoolID: "xai", Harness: "grok", Provider: "grok", ModelID: "grok-4.7-build-fast", Billing: "byok", Description: "Native Grok CLI fast build", Priority: 100, Enabled: true},
-
-		{Tier: TierLightweight, PoolID: "claude", Harness: "claudeAgent", Provider: "claudeAgent", ModelID: "claude-haiku-5-5", Billing: "byok", Description: "Native Claude Code Haiku 5.5", Priority: 100, Enabled: true},
-
-		{Tier: TierLightweight, PoolID: "codex", Harness: "codex", Provider: "codex", ModelID: "gpt-5.4-mini", Billing: "byok", Description: "Native Codex GPT-5.4 Mini", Priority: 100, Enabled: true},
-
-		{Tier: TierLightweight, PoolID: "cursor", Harness: "cursor", Provider: "cursor", ModelID: "gemini-3.8-flash", Billing: "byok", Description: "Cursor Gemini 3.8 Flash", Priority: 100, Enabled: true},
-		{Tier: TierLightweight, PoolID: "cursor", Harness: "cursor", Provider: "cursor", ModelID: "gpt-5.4-mini", Billing: "byok", Description: "Cursor GPT-5.4 Mini", Priority: 90, Enabled: true},
-
-		{Tier: TierLightweight, PoolID: "google-ai-studio", Harness: "pi", Provider: "openrouter", ModelID: "google/gemini-3.5-flash-lite", Billing: "byok", Description: "Fast Gemini 3.5 Flash Lite via Google AI Studio voucher", Priority: 100, InputCostPer1M: 0.15, OutputCostPer1M: 1.25, Enabled: true},
-		{Tier: TierLightweight, PoolID: "google-ai-studio", Harness: "pi", Provider: "openrouter", ModelID: "google/gemma-4-31b-it:free", Billing: "free", Description: "Free Gemma 4 31B on Google AI Studio", Priority: 90, Enabled: false},
-
-		{Tier: TierLightweight, PoolID: "chutes", Harness: "pi", Provider: "openrouter", ModelID: "qwen/qwen3.8-27b", Billing: "byok", Description: "Fast Qwen 3.8 27B open-weights on Chutes", Priority: 100, InputCostPer1M: 0.08, OutputCostPer1M: 0.24, Enabled: true},
-
-		{Tier: TierLightweight, PoolID: "openrouter-payg", Harness: "pi", Provider: "openrouter", ModelID: "deepseek/deepseek-v4.1-flash-1017", Billing: "payg", Description: "DeepSeek V4.1 Flash PAYG fallback", Priority: 100, InputCostPer1M: 0.20, OutputCostPer1M: 0.60, Enabled: true},
 	}
+	return append(models, defaultOpenRouterPresetModels()...)
 }
 
 func defaultExcludedModels() []string {

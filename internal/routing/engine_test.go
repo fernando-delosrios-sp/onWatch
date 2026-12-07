@@ -25,19 +25,25 @@ func TestWaterfallSixBucketsAndSoonestExpiry(t *testing.T) {
 	expSoon := now.Add(5 * 24 * time.Hour)
 	expLater := now.Add(15 * 24 * time.Hour)
 
-	pGoogle, _ := rs.GetPool("google-ai-studio")
-	pGoogle.ExpiresAt = &expSoon
-	pGoogle.Weight = 50 // lower weight, but soonest expiry must still win inside same bucket!
-	_ = rs.UpsertPool(*pGoogle)
-
-	pCursor, _ := rs.GetPool("cursor")
-	pCursor.ExpiresAt = &expLater
-	pCursor.Weight = 95
-	_ = rs.UpsertPool(*pCursor)
+	// Add two allowance pools to verify soonest-expiring wins inside bucket 3, plus a free pool for bucket 1.
+	_ = rs.UpsertPool(Pool{
+		ID: "free-test", DisplayName: "Free Test", Category: CategoryFree, Enabled: true,
+		PaceSlack: 0.10, Weight: 100, ProbeSource: "feedback_health", UpdatedAt: now,
+	})
+	_ = rs.UpsertPool(Pool{
+		ID: "allowance-soon", DisplayName: "Allowance Soon", Category: CategoryAllowance, Enabled: true,
+		CapUSD: 15, ResetDay: 1, ResetCycle: "monthly", PaceSlack: 0.10, Weight: 50, ProbeSource: "manual",
+		ExpiresAt: &expSoon, UpdatedAt: now,
+	})
+	_ = rs.UpsertPool(Pool{
+		ID: "allowance-later", DisplayName: "Allowance Later", Category: CategoryAllowance, Enabled: true,
+		CapUSD: 100, ResetDay: 1, ResetCycle: "monthly", PaceSlack: 0.10, Weight: 95, ProbeSource: "manual",
+		ExpiresAt: &expLater, UpdatedAt: now,
+	})
 
 	probes := mapProbeReader{
 		readings: map[string]ProbeReading{
-			"nvidia-free": {ProbeStatus: "ok"},
+			"free-test": {ProbeStatus: "ok"},
 			// antigravity-3p on pace (bucket 2)
 			"antigravity-3p": {
 				ProbeStatus:   "ok",
@@ -62,18 +68,12 @@ func TestWaterfallSixBucketsAndSoonestExpiry(t *testing.T) {
 				ElapsedShare:  0.50,
 				Windows:       []QuotaWindow{{Name: "credits", UsedShare: 0.90, ElapsedShare: 0.50}},
 			},
-			// claude & codex on pace (bucket 2)
-			"claude": {ProbeStatus: "ok", HasQuotaUsage: true, UsedShare: 0.10, ElapsedShare: 0.50},
-			"codex":  {ProbeStatus: "ok", HasQuotaUsage: true, UsedShare: 0.10, ElapsedShare: 0.50},
-			// antigravity-argon on pace (bucket 2)
-			"antigravity-argon": {ProbeStatus: "ok", HasQuotaUsage: true, UsedShare: 0.10, ElapsedShare: 0.50},
-			// cursor on pace (bucket 3, later expiry)
-			"cursor": {ProbeStatus: "ok", HasQuotaUsage: true, HasSpendData: true, SpentUSD: 100, LimitUSD: 500, UsedShare: 0.20, ElapsedShare: 0.55},
-			// google-ai-studio on pace (bucket 3, soonest expiry)
-			"google-ai-studio": {ProbeStatus: "ok", HasQuotaUsage: true, HasSpendData: true, SpentUSD: 2, LimitUSD: 15, UsedShare: 0.13, ElapsedShare: 0.55},
-			// chutes & openrouter-payg (bucket 6)
-			"chutes":          {ProbeStatus: "ok", HasQuotaUsage: true, HasSpendData: true, SpentUSD: 1, LimitUSD: 5, UsedShare: 0.20, ElapsedShare: 0.55},
-			"openrouter-payg": {ProbeStatus: "ok", HasQuotaUsage: true, HasSpendData: true, SpentUSD: 1, LimitUSD: 5, UsedShare: 0.20, ElapsedShare: 0.55},
+			// allowance-later on pace (bucket 3, later expiry)
+			"allowance-later": {ProbeStatus: "ok", HasQuotaUsage: true, HasSpendData: true, SpentUSD: 20, LimitUSD: 100, UsedShare: 0.20, ElapsedShare: 0.55},
+			// allowance-soon on pace (bucket 3, soonest expiry)
+			"allowance-soon": {ProbeStatus: "ok", HasQuotaUsage: true, HasSpendData: true, SpentUSD: 2, LimitUSD: 15, UsedShare: 0.13, ElapsedShare: 0.55},
+			// openrouter (bucket 3 allowance on pace)
+			"openrouter": {ProbeStatus: "ok", HasQuotaUsage: true, HasSpendData: true, SpentUSD: 1, LimitUSD: 5, UsedShare: 0.20, ElapsedShare: 0.55},
 		},
 	}
 
@@ -83,9 +83,10 @@ func TestWaterfallSixBucketsAndSoonestExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify monotonic bucket ordering 1 -> 2 -> 3 -> 4 -> 6
+	// Verify monotonic bucket ordering 1 -> 2 -> 3 -> 4
 	prevBucket := 0
 	pos := map[string]int{}
+	bucket := map[string]int{}
 	for i, st := range ranked {
 		if !st.Eligible {
 			t.Fatalf("expected all pools eligible, got %s ineligible: %s", st.Pool.ID, st.IneligibleReason)
@@ -95,19 +96,23 @@ func TestWaterfallSixBucketsAndSoonestExpiry(t *testing.T) {
 		}
 		prevBucket = st.WaterfallBucket
 		pos[st.Pool.ID] = i
+		bucket[st.Pool.ID] = st.WaterfallBucket
 	}
 
-	if pos["nvidia-free"] != 0 {
-		t.Fatalf("expected nvidia-free rank #1, got %d", pos["nvidia-free"]+1)
+	if pos["free-test"] != 0 {
+		t.Fatalf("expected free-test rank #1, got %d", pos["free-test"]+1)
 	}
-	if pos["google-ai-studio"] >= pos["cursor"] {
-		t.Fatalf("expected google-ai-studio (soonest expiry) before cursor, got %d vs %d", pos["google-ai-studio"], pos["cursor"])
+	if bucket["openrouter"] != 3 {
+		t.Fatalf("expected openrouter in allowance bucket 3, got %d", bucket["openrouter"])
 	}
-	if pos["cursor"] >= pos["antigravity-gemini"] {
-		t.Fatalf("expected bucket 3 (cursor) before bucket 4 (antigravity-gemini)")
+	if pos["allowance-soon"] >= pos["allowance-later"] {
+		t.Fatalf("expected allowance-soon (soonest expiry) before allowance-later, got %d vs %d", pos["allowance-soon"], pos["allowance-later"])
 	}
-	if pos["antigravity-gemini"] >= pos["chutes"] {
-		t.Fatalf("expected bucket 4 (antigravity-gemini) before bucket 6 (chutes)")
+	if pos["allowance-later"] >= pos["antigravity-gemini"] {
+		t.Fatalf("expected bucket 3 (allowance-later) before bucket 4 (antigravity-gemini)")
+	}
+	if pos["openrouter"] >= pos["antigravity-gemini"] {
+		t.Fatalf("expected bucket 3 (openrouter allowance) before bucket 4 (antigravity-gemini)")
 	}
 }
 
@@ -117,31 +122,24 @@ func TestSelectRoutePerTierPiPreferenceAndOverride(t *testing.T) {
 
 	probes := mapProbeReader{
 		readings: map[string]ProbeReading{
-			"nvidia-free":        {ProbeStatus: "ok"},
 			"antigravity-3p":     {ProbeStatus: "ok", HasQuotaUsage: true, UsedShare: 0.10, ElapsedShare: 0.50},
 			"antigravity-gemini": {ProbeStatus: "ok", HasQuotaUsage: true, UsedShare: 0.15, ElapsedShare: 0.50},
-			"antigravity-argon":  {ProbeStatus: "ok", HasQuotaUsage: true, UsedShare: 0.15, ElapsedShare: 0.50},
 			"xai":                {ProbeStatus: "ok", HasQuotaUsage: true, UsedShare: 0.15, ElapsedShare: 0.50},
-			"claude":             {ProbeStatus: "ok", HasQuotaUsage: true, UsedShare: 0.15, ElapsedShare: 0.50},
-			"codex":              {ProbeStatus: "ok", HasQuotaUsage: true, UsedShare: 0.15, ElapsedShare: 0.50},
-			"cursor":             {ProbeStatus: "ok", HasQuotaUsage: true, HasSpendData: true, SpentUSD: 100, LimitUSD: 500, UsedShare: 0.20, ElapsedShare: 0.55},
-			"google-ai-studio":   {ProbeStatus: "ok", HasQuotaUsage: true, HasSpendData: true, SpentUSD: 1, LimitUSD: 15, UsedShare: 0.06, ElapsedShare: 0.55},
-			"chutes":             {ProbeStatus: "ok", HasQuotaUsage: true, HasSpendData: true, SpentUSD: 0, LimitUSD: 5, UsedShare: 0, ElapsedShare: 0.55},
-			"openrouter-payg":    {ProbeStatus: "ok", HasQuotaUsage: true, HasSpendData: true, SpentUSD: 0, LimitUSD: 5, UsedShare: 0, ElapsedShare: 0.55},
+			"openrouter":         {ProbeStatus: "ok", HasQuotaUsage: true, HasSpendData: true, SpentUSD: 0, LimitUSD: 5, UsedShare: 0, ElapsedShare: 0.55},
 		},
 	}
 
 	eng := NewEngine(rs, probes)
 
-	// 1. Default pi + native harnesses:
-	//    - lightweight picks nvidia-free (bucket 1, pi)
+	// 1. Combined harnesses (pi, antigravity, grok):
+	//    - lightweight picks antigravity-gemini (bucket 2 subscription_on_pace, antigravity)
 	//    - workhorse picks antigravity-3p (bucket 2 subscription_on_pace, weight 100, claude-sonnet-5-5)
-	//    - frontier skips bucket 1 and picks antigravity-3p (bucket 2, weight 100, native antigravity)
-	resp, err := eng.SelectRoute(context.Background(), []string{"pi", "antigravity", "cursor", "claudeAgent"}, now)
+	//    - frontier picks antigravity-3p (bucket 2, weight 100, native antigravity)
+	resp, err := eng.SelectRoute(context.Background(), []string{"pi", "antigravity", "grok"}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp.TierSelections[TierLightweight].Pool != "nvidia-free" || resp.TierSelections[TierLightweight].Overlay != "" {
+	if resp.TierSelections[TierLightweight].Pool != "antigravity-gemini" {
 		t.Fatalf("unexpected lightweight route: %+v", resp.TierSelections[TierLightweight])
 	}
 	if resp.TierSelections[TierWorkhorse].Pool != "antigravity-3p" || resp.TierSelections[TierWorkhorse].Harness != "antigravity" {
@@ -150,26 +148,29 @@ func TestSelectRoutePerTierPiPreferenceAndOverride(t *testing.T) {
 	if resp.TierSelections[TierFrontier].Pool != "antigravity-3p" || resp.TierSelections[TierFrontier].Harness != "antigravity" {
 		t.Fatalf("expected frontier antigravity-3p with native antigravity harness, got %+v", resp.TierSelections[TierFrontier])
 	}
-	if len(resp.Tiers[TierFrontier]) != 2 || resp.Tiers[TierFrontier][0].Status != "ready" {
-		t.Fatalf("expected 2 ready frontier candidates, got %+v", resp.Tiers[TierFrontier])
+	if len(resp.Tiers[TierFrontier]) != 1 || resp.Tiers[TierFrontier][0].Status != "ready" {
+		t.Fatalf("expected 1 ready frontier candidate, got %+v", resp.Tiers[TierFrontier])
 	}
 
-	// 1b. Pi-only harness: skips antigravity-* pools (which are not available to pi) and picks xai (bucket 2 on-pace)
+	// 1b. Pi-only harness: picks openrouter presets
 	piResp, err := eng.SelectRoute(context.Background(), []string{"pi"}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if piResp.TierSelections[TierFrontier].Pool != "xai" || piResp.TierSelections[TierFrontier].Harness != "pi" {
-		t.Fatalf("expected pi-only frontier route on xai (subscription on-pace), got %+v", piResp.TierSelections[TierFrontier])
+	if piResp.TierSelections[TierFrontier].Pool != "openrouter" || piResp.TierSelections[TierFrontier].Harness != "pi" {
+		t.Fatalf("expected pi-only frontier route on openrouter, got %+v", piResp.TierSelections[TierFrontier])
+	}
+	if piResp.Tiers[TierFrontier][0].Model != "@preset/google-frontier" {
+		t.Fatalf("expected @preset/google-frontier first, got %+v", piResp.Tiers[TierFrontier][0])
 	}
 
-	// 2. Cursor-only harness filters out pi-only and antigravity routes -> frontier picks cursor
-	cursorResp, err := eng.SelectRoute(context.Background(), []string{"cursor"}, now)
+	// 2. Grok-only harness filters out pi-only and antigravity routes -> frontier picks xai
+	grokResp, err := eng.SelectRoute(context.Background(), []string{"grok"}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cursorResp.TierSelections[TierFrontier].Pool != "cursor" || cursorResp.TierSelections[TierFrontier].Harness != "cursor" {
-		t.Fatalf("expected cursor-only frontier route, got %+v", cursorResp.TierSelections[TierFrontier])
+	if grokResp.TierSelections[TierFrontier].Pool != "xai" || grokResp.TierSelections[TierFrontier].Harness != "grok" {
+		t.Fatalf("expected grok-only frontier route, got %+v", grokResp.TierSelections[TierFrontier])
 	}
 }
 
@@ -179,47 +180,47 @@ func TestSelectRouteStickyPoolExcludeAndTier(t *testing.T) {
 
 	probes := mapProbeReader{
 		readings: map[string]ProbeReading{
-			"nvidia-free":      {ProbeStatus: "ok"},
-			"google-ai-studio": {ProbeStatus: "ok", HasQuotaUsage: true, UsedShare: 0.10, ElapsedShare: 0.50},
-			"xai":              {ProbeStatus: "ok", HasQuotaUsage: true, UsedShare: 0.90, ElapsedShare: 0.40},
+			"openrouter": {ProbeStatus: "ok", HasQuotaUsage: true, HasSpendData: true, SpentUSD: 1, LimitUSD: 5, UsedShare: 0.20, ElapsedShare: 0.50},
+			"xai":        {ProbeStatus: "ok", HasQuotaUsage: true, UsedShare: 0.90, ElapsedShare: 0.40},
 		},
 	}
 	eng := NewEngine(rs, probes)
 
-	// StickyPool honors an eligible pool and echoes StickyPool; excludes omit matching @preset or model IDs.
+	// StickyPool=openrouter with tier=workhorse returns only workhorse and marks stickyPool=openrouter.
 	resp, err := eng.SelectRouteWithOptions(context.Background(), RouteOptions{
 		Harnesses:  []string{"pi"},
 		Tier:       TierWorkhorse,
-		StickyPool: "google-ai-studio",
+		StickyPool: "openrouter",
 	}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp.StickyPool != "google-ai-studio" {
-		t.Fatalf("expected stickyPool google-ai-studio, got %q", resp.StickyPool)
+	if resp.StickyPool != "openrouter" {
+		t.Fatalf("expected stickyPool openrouter, got %q", resp.StickyPool)
 	}
 	if len(resp.Tiers) != 1 || len(resp.Tiers[TierWorkhorse]) < 2 {
-		t.Fatalf("expected workhorse candidates for google-ai-studio, got %+v", resp.Tiers)
+		t.Fatalf("expected workhorse candidates for openrouter, got %+v", resp.Tiers)
 	}
-	if resp.Tiers[TierWorkhorse][0].ID != "openrouter/google/gemini-4-hydrogen" {
-		t.Fatalf("expected openrouter/google/gemini-4-hydrogen first candidate, got %+v", resp.Tiers[TierWorkhorse][0])
+	if resp.Tiers[TierWorkhorse][0].ID != "openrouter/@preset/google-workhorse" {
+		t.Fatalf("expected openrouter/@preset/google-workhorse first candidate, got %+v", resp.Tiers[TierWorkhorse][0])
 	}
 
-	// Excluding openrouter/nvidia/nemotron-3-ultra-550b-a55b:free skips nvidia-free on workhorse.
+	// Excluding openrouter/@preset/google-workhorse drops it from workhorse candidates.
 	exclResp, err := eng.SelectRouteWithOptions(context.Background(), RouteOptions{
 		Harnesses: []string{"pi"},
-		Exclude:   []string{"openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"},
+		Tier:      TierWorkhorse,
+		Exclude:   []string{"openrouter/@preset/google-workhorse"},
 	}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if exclResp.TierSelections[TierWorkhorse].Pool == "nvidia-free" {
-		t.Fatalf("expected nvidia-free excluded when openrouter/nvidia/nemotron-3-ultra-550b-a55b:free is excluded")
+	if len(exclResp.Tiers[TierWorkhorse]) == 0 || exclResp.Tiers[TierWorkhorse][0].ID == "openrouter/@preset/google-workhorse" {
+		t.Fatalf("expected openrouter/@preset/google-workhorse excluded, got %+v", exclResp.Tiers[TierWorkhorse])
 	}
 
 	// Ahead-of-pace sticky pool is still eligible and gets status="ahead".
 	aheadResp, err := eng.SelectRouteWithOptions(context.Background(), RouteOptions{
-		Harnesses:  []string{"pi"},
+		Harnesses:  []string{"pi", "grok"},
 		Tier:       TierFrontier,
 		StickyPool: "xai",
 	}, now)
@@ -235,15 +236,15 @@ func TestReserveEnforcement(t *testing.T) {
 	_, rs := openTestRoutingDB(t)
 	now := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
 
-	pCur, _ := rs.GetPool("cursor")
-	pCur.CapUSD = 500
-	pCur.ReserveUSD = 120
-	_ = rs.UpsertPool(*pCur)
+	pOR, _ := rs.GetPool("openrouter")
+	pOR.CapUSD = 500
+	pOR.ReserveUSD = 120
+	_ = rs.UpsertPool(*pOR)
 
 	eng := NewEngine(rs, mapProbeReader{
 		readings: map[string]ProbeReading{
 			// 390 spent + 120 reserve > 500 cap => reserve reached!
-			"cursor": {ProbeStatus: "ok", HasQuotaUsage: true, HasSpendData: true, SpentUSD: 390, LimitUSD: 500, UsedShare: 0.78, ElapsedShare: 0.55},
+			"openrouter": {ProbeStatus: "ok", HasQuotaUsage: true, HasSpendData: true, SpentUSD: 390, LimitUSD: 500, UsedShare: 0.78, ElapsedShare: 0.55},
 		},
 	})
 	ranked, err := eng.RankPools(context.Background(), now)
@@ -251,30 +252,37 @@ func TestReserveEnforcement(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, st := range ranked {
-		if st.Pool.ID == "cursor" {
+		if st.Pool.ID == "openrouter" {
 			if st.Eligible {
-				t.Fatalf("expected cursor ineligible when reserve reached")
+				t.Fatalf("expected openrouter ineligible when reserve reached")
 			}
 			return
 		}
 	}
-	t.Fatal("cursor pool not found")
+	t.Fatal("openrouter pool not found")
 }
 
 func TestExcludeFreeModelsAndPools(t *testing.T) {
 	_, rs := openTestRoutingDB(t)
 	now := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
 
-	// Re-enable a free model inside google-ai-studio to verify ExcludeFree strips per-model free routes too.
+	// Add a free pool and a free model inside openrouter to verify ExcludeFree strips both.
+	_ = rs.UpsertPool(Pool{
+		ID: "free-pool", DisplayName: "Free Pool", Category: CategoryFree, Enabled: true,
+		PaceSlack: 0.10, Weight: 100, ProbeSource: "feedback_health", UpdatedAt: now,
+	})
+	_, _ = rs.UpsertModel(RouteModel{
+		Tier: TierLightweight, PoolID: "free-pool", Harness: "pi", Provider: "nvidia",
+		ModelID: "nvidia/nemotron-3.5-lightning:free", Billing: "free", Priority: 100, Enabled: true,
+	})
 	_, err := rs.UpsertModel(RouteModel{
 		Tier:     TierLightweight,
-		PoolID:   "google-ai-studio",
+		PoolID:   "openrouter",
 		Harness:  "pi",
-		Provider: "google-ai-studio",
-		Overlay:  "@preset/code-google",
+		Provider: "openrouter",
 		ModelID:  "google/gemma-4-31b-it:free",
 		Billing:  "free",
-		Priority: 90,
+		Priority: 200,
 		Enabled:  true,
 	})
 	if err != nil {
@@ -283,35 +291,35 @@ func TestExcludeFreeModelsAndPools(t *testing.T) {
 
 	probes := mapProbeReader{
 		readings: map[string]ProbeReading{
-			"nvidia-free":      {ProbeStatus: "ok"},
-			"xai":              {ProbeStatus: "ok", HasQuotaUsage: true, UsedShare: 0.10, ElapsedShare: 0.50},
-			"google-ai-studio": {ProbeStatus: "ok", HasQuotaUsage: true, UsedShare: 0.10, ElapsedShare: 0.50},
+			"free-pool":  {ProbeStatus: "ok"},
+			"xai":        {ProbeStatus: "ok", HasQuotaUsage: true, UsedShare: 0.10, ElapsedShare: 0.50},
+			"openrouter": {ProbeStatus: "ok", HasQuotaUsage: true, HasSpendData: true, SpentUSD: 1, LimitUSD: 5, UsedShare: 0.20, ElapsedShare: 0.50},
 		},
 	}
 	eng := NewEngine(rs, probes)
 
-	// Without ExcludeFree, nvidia-free wins lightweight & workhorse.
+	// Without ExcludeFree, free-pool wins lightweight.
 	defaultResp, err := eng.SelectRouteWithOptions(context.Background(), RouteOptions{
 		Harnesses: []string{"pi"},
 	}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if defaultResp.TierSelections[TierLightweight].Pool != "nvidia-free" {
-		t.Fatalf("expected nvidia-free without ExcludeFree, got %s", defaultResp.TierSelections[TierLightweight].Pool)
+	if defaultResp.TierSelections[TierLightweight].Pool != "free-pool" {
+		t.Fatalf("expected free-pool without ExcludeFree, got %s", defaultResp.TierSelections[TierLightweight].Pool)
 	}
 
-	// With ExcludeFree, nvidia-free and free models are omitted across all tiers (even if stickyPool="nvidia-free").
+	// With ExcludeFree, free-pool and free models are omitted across all tiers (even if stickyPool="free-pool").
 	paidResp, err := eng.SelectRouteWithOptions(context.Background(), RouteOptions{
 		Harnesses:   []string{"pi"},
-		StickyPool:  "nvidia-free",
+		StickyPool:  "free-pool",
 		ExcludeFree: true,
 	}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if paidResp.StickyPool == "nvidia-free" {
-		t.Fatalf("expected nvidia-free sticky pool not honored when ExcludeFree is true")
+	if paidResp.StickyPool == "free-pool" {
+		t.Fatalf("expected free-pool sticky pool not honored when ExcludeFree is true")
 	}
 	for _, tier := range AllTiers {
 		sel := paidResp.TierSelections[tier]

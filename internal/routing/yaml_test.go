@@ -27,7 +27,7 @@ func TestCatalogYAMLRoundTripAndOrIacCompatibility(t *testing.T) {
 		t.Fatalf("unexpected header in exported YAML: %+v", raw)
 	}
 	text := string(data)
-	for _, want := range []string{"lightweight:", "workhorse:", "frontier:", "excluded_models:", "x-ai/grok-4.7"} {
+	for _, want := range []string{"lightweight:", "workhorse:", "frontier:", "excluded_models:", "grok-4.7"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("exported YAML missing %q", want)
 		}
@@ -40,12 +40,12 @@ func TestCatalogYAMLRoundTripAndOrIacCompatibility(t *testing.T) {
 	}
 	cat.ExcludedModels = append(cat.ExcludedModels, "example/bad-model")
 	cat.Tiers[TierWorkhorse] = append(cat.Tiers[TierWorkhorse], CatalogModelYAML{
-		ID:       "nvidia/test-added:free",
-		Provider: "nvidia",
-		Billing:  "free",
+		ID:       "@preset/test-added",
+		Provider: "openrouter",
+		Billing:  "payg",
 		Enabled:  true,
 		Notes:    "added via yaml import",
-		Pool:     "nvidia-free",
+		Pool:     "openrouter",
 		Harness:  "pi",
 		Priority: 150,
 	})
@@ -71,7 +71,7 @@ func TestCatalogYAMLRoundTripAndOrIacCompatibility(t *testing.T) {
 	models, _ := rs.ListModels()
 	foundModel := false
 	for _, m := range models {
-		if m.ModelID == "nvidia/test-added:free" && m.Priority == 150 {
+		if m.ModelID == "@preset/test-added" && m.Priority == 150 {
 			foundModel = true
 		}
 	}

@@ -199,3 +199,106 @@ func TestAgyLaunchArgs_PassCSRFToken(t *testing.T) {
 		t.Fatalf("agyLaunchArgs(%q) = %q", a, args)
 	}
 }
+
+func TestParseAgyUsageJSON_Valid(t *testing.T) {
+	payload := `{"conversation_id":"","status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+		{"name":"Gemini Models","buckets":[
+			{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.984,"reset_time":"2026-12-12T19:57:44Z"},
+			{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.957,"reset_time":"2026-12-06T00:57:44Z"}
+		]},
+		{"name":"Claude and GPT models","buckets":[
+			{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.645,"reset_time":"2026-12-05T22:58:45Z"},
+			{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}
+		]}
+	]}}}`
+
+	rows, err := ParseAgyUsageJSON([]byte(payload))
+	if err != nil {
+		t.Fatalf("ParseAgyUsageJSON: %v", err)
+	}
+	if len(rows) != 4 {
+		t.Fatalf("expected 4 bucket rows, got %d", len(rows))
+	}
+
+	byID := map[string]AntigravityModelQuota{}
+	for _, r := range rows {
+		byID[r.ModelID] = r
+	}
+	if got := byID["gemini-weekly"].Label; got != "Gemini Weekly" {
+		t.Errorf("gemini-weekly label = %q, want %q", got, "Gemini Weekly")
+	}
+	if got := byID["3p-weekly"].RemainingFraction; got != 0.645 {
+		t.Errorf("3p-weekly fraction = %v, want 0.645", got)
+	}
+	if byID["gemini-weekly"].ResetTime == nil {
+		t.Error("gemini-weekly resetTime should be parsed")
+	}
+	if byID["3p-5h"].ResetTime != nil {
+		t.Errorf("3p-5h epoch resetTime should be nil, got %v", byID["3p-5h"].ResetTime)
+	}
+}
+
+func TestParseAgyUsageJSON_Errors(t *testing.T) {
+	if _, err := ParseAgyUsageJSON([]byte("not json")); err == nil {
+		t.Error("expected error on invalid JSON")
+	}
+	if _, err := ParseAgyUsageJSON([]byte(`{"status":"SUCCESS"}`)); err == nil {
+		t.Error("expected error on missing command data")
+	}
+	if _, err := ParseAgyUsageJSON([]byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}`)); err == nil {
+		t.Error("expected error on empty groups")
+	}
+}
+
+func TestAgyRunner_FetchUsageCLI(t *testing.T) {
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "agy")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write fake agy: %v", err)
+	}
+	t.Setenv("ANTIGRAVITY_CLI_PATH", fake)
+
+	r := NewAntigravityCLIRunner(nil)
+	defer r.Stop()
+	r.runUsageCmd = func(ctx context.Context, binPath string) ([]byte, error) {
+		return []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+			{"name":"Gemini Models","buckets":[
+				{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.9,"reset_time":"2026-12-12T19:57:44Z"}
+			]}
+		]}}}`), nil
+	}
+
+	snap, err := r.Fetch(context.Background())
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if snap.Source != AntigravitySourceCLI {
+		t.Errorf("source = %q, want %q", snap.Source, AntigravitySourceCLI)
+	}
+	if len(snap.Models) != 1 || snap.Models[0].ModelID != "gemini-weekly" {
+		t.Fatalf("unexpected models: %+v", snap.Models)
+	}
+}
+
+func TestAgyRunner_FetchUsageCLI_NotAuthenticated(t *testing.T) {
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "agy")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write fake agy: %v", err)
+	}
+	t.Setenv("ANTIGRAVITY_CLI_PATH", fake)
+
+	r := NewAntigravityCLIRunner(nil)
+	defer r.Stop()
+	r.runUsageCmd = func(ctx context.Context, binPath string) ([]byte, error) {
+		return []byte(`You are not logged into Antigravity.`), context.DeadlineExceeded
+	}
+
+	_, err := r.Fetch(context.Background())
+	if err == nil {
+		t.Fatal("expected error when not authenticated")
+	}
+	if err != ErrAntigravityNotAuthenticated {
+		t.Fatalf("err = %v, want %v", err, ErrAntigravityNotAuthenticated)
+	}
+}

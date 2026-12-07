@@ -1793,6 +1793,7 @@ var providerSecretKeys = map[string]bool{
 	"token":       true,
 	"csrf_token":  true,
 	"auth_cookie": true,
+	"cookies":     true,
 }
 
 // stripProviderSecrets removes sensitive field values from provider_settings
@@ -4527,81 +4528,39 @@ func (h *Handler) buildOpenRouterCurrentOK() (response map[string]interface{}, r
 				"rate":        0.0,
 				"projected":   0.0,
 			}
-			effectiveKeyLimit := latest.Limit
-			if poolCap := h.routingPoolCapUSD("openrouter-payg"); poolCap > 0 {
-				effectiveKeyLimit = &poolCap
+			if latest.Label != "" {
+				credits["label"] = latest.Label
 			}
-			if effectiveKeyLimit != nil && *effectiveKeyLimit > 0 {
-				credits["cap"] = *effectiveKeyLimit
+			poolCap := h.routingPoolCapUSD("openrouter")
+			budget := api.ComputeOpenRouterBudget(latest.Usage, latest.Limit, latest.LimitRemaining, latest.AccountCredits, poolCap)
+			if budget.Cap > 0 {
+				credits["cap"] = budget.Cap
 			}
-			if latest.AccountCredits != nil {
-				account := latest.AccountCredits
+			if budget.HasLimit {
+				credits["usage"] = budget.Usage
+				credits["limit"] = budget.Limit
+				credits["remaining"] = budget.Remaining
+			}
+			if budget.Source == "account" {
 				credits["name"] = "Account Credits"
 				credits["source"] = "account"
-				credits["usage"] = account.TotalUsage
-				credits["limit"] = account.TotalCredits
-				remaining := account.TotalCredits - account.TotalUsage
-				if remaining < 0 {
-					remaining = 0
+			}
+			// Available % (good): against routing/key cap when set, else remaining/limit.
+			credits["percent"] = 0.0
+			if budget.Cap > 0 {
+				rem := budget.Remaining
+				if rem < 0 {
+					rem = 0
 				}
-				credits["remaining"] = remaining
-				// New semantics (per user request for cap vs available):
-				// - If user set a key/routing cap (> 0), take the cap as 100% reference.
-				//   percent = (min(remaining_credit, cap) / cap) * 100  (so >=cap → 100% available)
-				// - Without a cap, always 100% if remaining credit > 0, else 0.
-				credits["percent"] = 0.0
-				if effectiveKeyLimit != nil && *effectiveKeyLimit > 0 {
-					cap := *effectiveKeyLimit
-					rem := remaining
-					if latest.LimitRemaining != nil && *latest.LimitRemaining < rem {
-						rem = *latest.LimitRemaining
-					}
-					if rem < 0 {
-						rem = 0
-					}
-					avail := rem
-					if avail > cap {
-						avail = cap
-					}
-					if avail < 0 {
-						avail = 0
-					}
-					credits["percent"] = (avail / cap) * 100
-				} else if remaining > 0 {
-					credits["percent"] = 100.0
+				avail := rem
+				if avail > budget.Cap {
+					avail = budget.Cap
 				}
-			} else {
-				if effectiveKeyLimit != nil && *effectiveKeyLimit > 0 {
-					l := *effectiveKeyLimit
-					credits["limit"] = l
-					rem := 0.0
-					if latest.LimitRemaining != nil {
-						rem = *latest.LimitRemaining
-					} else {
-						rem = l - latest.Usage
-					}
-					if rem < 0 {
-						rem = 0
-					}
-					avail := rem
-					if avail > l {
-						avail = l
-					}
-					credits["percent"] = (avail / l) * 100
-					credits["remaining"] = rem
-				}
-				if latest.LimitRemaining != nil {
-					credits["remaining"] = *latest.LimitRemaining
-				}
-				// no cap at all: 100 if positive credit indicator, else 0 (rare path)
-				if (effectiveKeyLimit == nil || *effectiveKeyLimit <= 0) && credits["percent"] == 0.0 {
-					if latest.LimitRemaining != nil && *latest.LimitRemaining > 0 {
-						credits["percent"] = 100.0
-					} else if latest.Usage == 0 {
-						// uncapped key with no usage reported yet often means available credit
-						credits["percent"] = 100.0
-					}
-				}
+				credits["percent"] = (avail / budget.Cap) * 100
+			} else if budget.HasLimit && budget.Limit > 0 {
+				credits["percent"] = (budget.Remaining / budget.Limit) * 100
+			} else if budget.Remaining > 0 || (latest.LimitRemaining != nil && *latest.LimitRemaining > 0) || latest.Usage == 0 {
+				credits["percent"] = 100.0
 			}
 
 			// Post-process for OpenRouter credits semantics:
@@ -4624,7 +4583,8 @@ func (h *Handler) buildOpenRouterCurrentOK() (response map[string]interface{}, r
 					util = 100
 				}
 				credits["percent"] = util
-				credits["cardPercent"] = good
+				credits["usagePercent"] = util
+				credits["cardPercent"] = util
 				credits["remainingPercent"] = good
 			}
 
@@ -4644,6 +4604,7 @@ func (h *Handler) buildOpenRouterCurrentOK() (response map[string]interface{}, r
 			}
 
 			response["credits"] = credits
+			applyDisplayModeToResponse(response, h.getDisplayMode("openrouter"))
 		}
 	}
 
@@ -4863,10 +4824,17 @@ func (h *Handler) buildOpenRouterInsights(hidden map[string]bool) insightsRespon
 
 	if latest.Limit != nil && *latest.Limit > 0 && !hidden["remaining"] {
 		remaining := *latest.Limit - latest.Usage
+		if latest.LimitRemaining != nil {
+			remaining = *latest.LimitRemaining
+		}
 		if remaining < 0 {
 			remaining = 0
 		}
-		pct := (latest.Usage / *latest.Limit) * 100
+		used := *latest.Limit - remaining
+		if used < 0 {
+			used = 0
+		}
+		pct := (used / *latest.Limit) * 100
 		resp.Stats = append(resp.Stats, insightStat{
 			Label: "Remaining", Value: fmt.Sprintf("$%.4f", remaining), Sublabel: fmt.Sprintf("%.1f%% used", pct),
 		})
@@ -4892,7 +4860,14 @@ func (h *Handler) buildOpenRouterInsights(hidden map[string]bool) insightsRespon
 	}
 
 	if latest.Limit != nil && *latest.Limit > 0 {
-		pct := (latest.Usage / *latest.Limit) * 100
+		used := latest.Usage
+		if latest.LimitRemaining != nil {
+			used = *latest.Limit - *latest.LimitRemaining
+			if used < 0 {
+				used = 0
+			}
+		}
+		pct := (used / *latest.Limit) * 100
 		if pct >= 90 && !hidden["high_usage"] {
 			resp.Insights = append(resp.Insights, insightItem{
 				Type: "warning", Severity: "high",

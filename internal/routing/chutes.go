@@ -237,10 +237,10 @@ func NewOpenRouterKeyClient(baseURL string, httpClient *http.Client) *OpenRouter
 	}
 }
 
-// FetchPAYGSnapshot calls /api/v1/key and returns a ProbeSnapshot for openrouter-payg.
+// FetchPAYGSnapshot calls /api/v1/key and returns a ProbeSnapshot for openrouter.
 func (c *OpenRouterKeyClient) FetchPAYGSnapshot(ctx context.Context, apiKey string, fallbackCapUSD float64, now time.Time) (ProbeSnapshot, error) {
 	if strings.TrimSpace(apiKey) == "" {
-		return ProbeSnapshot{}, fmt.Errorf("openrouter payg key is empty")
+		return ProbeSnapshot{}, fmt.Errorf("openrouter key is empty")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/v1/key", nil)
 	if err != nil {
@@ -297,7 +297,7 @@ func (c *OpenRouterKeyClient) FetchPAYGSnapshot(ctx context.Context, apiKey stri
 
 	return ProbeSnapshot{
 		ProbeSource: "openrouter",
-		PoolID:      "openrouter-payg",
+		PoolID:      "openrouter",
 		UsedUSD:     used,
 		LimitUSD:    limit,
 		UsedPercent: pct,
@@ -356,7 +356,7 @@ func (p *Poller) Run(ctx context.Context) {
 // PollAll polls all configured external routing probes.
 func (p *Poller) PollAll(ctx context.Context) {
 	_, _ = p.ProbePool(ctx, "chutes")
-	_, _ = p.ProbePool(ctx, "openrouter-payg")
+	_, _ = p.ProbePool(ctx, "openrouter")
 	_, _ = p.ProbePool(ctx, "google-ai-studio")
 }
 
@@ -392,7 +392,7 @@ func (p *Poller) ProbePool(ctx context.Context, poolID string) (*ProbeSnapshot, 
 		}
 		return &snap, nil
 
-	case "openrouter-payg":
+	case "openrouter", "openrouter-payg":
 		key := p.resolveSecret(settingOpenRouterPAYGKey, "OPENROUTER_PAYG_API_KEY")
 		if key == "" {
 			return nil, nil

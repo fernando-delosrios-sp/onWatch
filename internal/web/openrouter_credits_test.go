@@ -16,7 +16,9 @@ import (
 func TestOpenRouterAccountCreditsFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name                                string
+		usage                               float64
 		limit                               *float64
+		limitRem                            *float64
 		account                             *api.OpenRouterAccountCredits
 		routingCap                          float64
 		wantSource                          string
@@ -24,11 +26,13 @@ func TestOpenRouterAccountCreditsFallback(t *testing.T) {
 		wantCap                             float64
 		wantPercent                         float64
 	}{
-		{"account credits when no limit", nil, &api.OpenRouterAccountCredits{TotalCredits: 100, TotalUsage: 25}, 0, "account", 25, 100, 75, 0, 100},
-		{"account credits prioritized over key limit", floatPointerOpenRouter(50), &api.OpenRouterAccountCredits{TotalCredits: 100, TotalUsage: 25}, 0, "account", 25, 100, 75, 50, 100},
-		{"account credits with routing fallback cap", nil, &api.OpenRouterAccountCredits{TotalCredits: 30, TotalUsage: 26}, 5, "account", 26, 30, 4, 5, 80},
-		{"account credits with routing $5 cap overrides key limit", floatPointerOpenRouter(15), &api.OpenRouterAccountCredits{TotalCredits: 30, TotalUsage: 18.32}, 5, "account", 18.32, 30, 11.68, 5, 100},
-		{"key limit when account credits nil", floatPointerOpenRouter(50), nil, 0, "", 10, 50, 40, 50, 80},
+		{"account credits when no limit", 10, nil, nil, &api.OpenRouterAccountCredits{TotalCredits: 100, TotalUsage: 25}, 0, "account", 25, 100, 75, 0, 75},
+		{"key limit prioritized over account credits", 10, floatPointerOpenRouter(50), floatPointerOpenRouter(40), &api.OpenRouterAccountCredits{TotalCredits: 100, TotalUsage: 25}, 0, "", 10, 50, 40, 50, 80},
+		{"monthly reset key reports zero used of limit despite prior usage and account credits", 12.34, floatPointerOpenRouter(50), floatPointerOpenRouter(50), &api.OpenRouterAccountCredits{TotalCredits: 100, TotalUsage: 25}, 0, "", 0, 50, 50, 50, 100},
+		{"account credits with routing fallback cap", 10, nil, nil, &api.OpenRouterAccountCredits{TotalCredits: 30, TotalUsage: 26}, 5, "account", 26, 30, 4, 5, 80},
+		{"key limit with routing $5 cap", 0, floatPointerOpenRouter(15), floatPointerOpenRouter(15), &api.OpenRouterAccountCredits{TotalCredits: 30, TotalUsage: 18.32}, 5, "", 0, 5, 15, 5, 100},
+		{"key limit when account credits nil", 10, floatPointerOpenRouter(50), floatPointerOpenRouter(40), nil, 0, "", 10, 50, 40, 50, 80},
+		{"key limit preferred even when account looks tighter", 0, floatPointerOpenRouter(50), floatPointerOpenRouter(50), &api.OpenRouterAccountCredits{TotalCredits: 30, TotalUsage: 29.484610795}, 0, "", 0, 50, 50, 50, 100},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, s, _ := newSharedMemoryMenubarHandler(t, &config.Config{OpenRouterAPIKey: "test"})
@@ -37,7 +41,7 @@ func TestOpenRouterAccountCreditsFallback(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				p, err := rs.GetPool("openrouter-payg")
+				p, err := rs.GetPool("openrouter")
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -46,12 +50,7 @@ func TestOpenRouterAccountCreditsFallback(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			limitRem := floatPointerOpenRouter(40)
-			if tc.account != nil {
-				// do not inject a LimitRemaining that would shadow account remaining for cap-available calc in account tests
-				limitRem = nil
-			}
-			_, err := s.InsertOpenRouterSnapshot(&api.OpenRouterSnapshot{CapturedAt: time.Now().UTC(), Usage: 10, Limit: tc.limit, LimitRemaining: limitRem, AccountCredits: tc.account})
+			_, err := s.InsertOpenRouterSnapshot(&api.OpenRouterSnapshot{CapturedAt: time.Now().UTC(), Label: "Pi (d9f)", Usage: tc.usage, Limit: tc.limit, LimitRemaining: tc.limitRem, AccountCredits: tc.account})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -124,10 +123,10 @@ func TestChutesCreditsCapAndAvailableSemantics(t *testing.T) {
 			wantStatus:   "critical",
 		},
 		{
-			name:         "uncapped with positive balance reports 100%",
+			name:         "uncapped with positive balance uses credit as limit",
 			routingCap:   0,
 			snapBalance:  4.9635,
-			wantLimit:    0,
+			wantLimit:    4.9635,
 			wantUsed:     0,
 			wantAvailPct: 100.0,
 			wantStatus:   "healthy",
@@ -148,12 +147,14 @@ func TestChutesCreditsCapAndAvailableSemantics(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			p, err := rs.GetPool("chutes")
-			if err != nil {
-				t.Fatal(err)
-			}
-			p.CapUSD = tc.routingCap
-			if err := rs.UpsertPool(*p); err != nil {
+			if err := rs.UpsertPool(routing.Pool{
+				ID:          "chutes",
+				DisplayName: "Chutes",
+				Category:    routing.CategoryPAYG,
+				Enabled:     true,
+				CapUSD:      tc.routingCap,
+				UpdatedAt:   time.Now().UTC(),
+			}); err != nil {
 				t.Fatal(err)
 			}
 			_, err = s.InsertChutesSnapshot(&api.ChutesSnapshot{

@@ -650,41 +650,41 @@
 }
 
 .pe-cap {
-  width: 52px;
+  width: 68px;
   font-family: var(--font-mono);
 }
 
 .pe-inner-wh {
-  width: 38px;
+  width: 44px;
   font-family: var(--font-mono);
 }
 
 .pe-in-cost,
 .pe-out-cost {
-  width: 40px;
+  width: 56px;
   font-family: var(--font-mono);
 }
 
 .pe-expires {
-  width: 82px;
+  width: 108px;
   font-family: var(--font-mono);
   font-size: 0.74rem;
 }
 
 .pe-slack {
-  width: 48px;
+  width: 56px;
   font-family: var(--font-mono);
 }
 
 .pe-weight {
-  width: 44px;
+  width: 52px;
   font-family: var(--font-mono);
 }
 
 .pe-category,
-.pe-routing,
 .pe-cycle {
-  max-width: 90px;
+  min-width: 96px;
+  max-width: 120px;
 }
 
 .pe-actions {

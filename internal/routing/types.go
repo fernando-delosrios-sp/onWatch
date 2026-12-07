@@ -5,28 +5,6 @@ import (
 	"time"
 )
 
-// T3Harnesses lists the coding harnesses available in T3 Code.
-var T3Harnesses = []string{
-	"pi",
-	"antigravity",
-	"cursor",
-	"grok",
-	"claudeAgent",
-	"codex",
-	"opencode",
-}
-
-// ValidHarness reports whether h is an available T3 coding harness.
-func ValidHarness(h string) bool {
-	norm := strings.TrimSpace(h)
-	for _, v := range T3Harnesses {
-		if strings.EqualFold(v, norm) {
-			return true
-		}
-	}
-	return false
-}
-
 // GenerateOpenRouterModel maps a BYOK provider model name to an OpenRouter model identifier.
 func GenerateOpenRouterModel(provider, modelID string) string {
 	model := strings.TrimSpace(modelID)
@@ -162,7 +140,6 @@ type Pool struct {
 	Weight           int          `json:"weight"`
 	ProbeSource      string       `json:"probe_source"`
 	CycleStart       *time.Time   `json:"cycle_start,omitempty"`
-	RoutingProvider  string       `json:"routing_provider,omitempty"` // e.g. "openrouter" or ""
 	InputCostPer1M   float64      `json:"input_cost_per_1m"`
 	OutputCostPer1M  float64      `json:"output_cost_per_1m"`
 	Notes            string       `json:"notes,omitempty"`
@@ -172,8 +149,7 @@ type Pool struct {
 // IsBuiltinPool reports whether the pool's category is locked to a built-in integration probe.
 func (p Pool) IsBuiltinPool() bool {
 	switch p.ProbeSource {
-	case "antigravity_3p", "antigravity_argon", "antigravity_gemini", "antigravity_flash", "grok",
-		"anthropic", "codex", "cursor", "chutes", "openrouter", "google_ai_studio", "feedback_health":
+	case "antigravity_3p", "antigravity_gemini", "grok", "openrouter":
 		return true
 	default:
 		return false
